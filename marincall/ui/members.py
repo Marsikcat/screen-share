@@ -1,9 +1,8 @@
 """Right column: who is in the room, online first."""
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
-from . import icons
 from .message import readable
 from .sidebar import elide
 from .theme import T
@@ -16,7 +15,7 @@ class MemberRow(QFrame):
         self.core, self.uid, self.on_dm = core, m["uid"], on_dm
         if self.uid != core.me:
             self.setCursor(Qt.PointingHandCursor)
-            self.setToolTip("Двойной щелчок — написать лично")
+            self.setToolTip("Двойной щелчок – написать лично")
         self.setStyleSheet(f"MemberRow {{ border-radius: 4px; }}"
                            f"MemberRow:hover {{ background: {T.c['hover']}; }}")
         lay = QHBoxLayout(self)
@@ -24,6 +23,9 @@ class MemberRow(QFrame):
         lay.setSpacing(10)
         av = Avatar.of(m, 32)
         av.status = m["status"]
+        self.av = av
+        av.set_speaking(core.is_speaking(self.uid))
+        core.speaking_changed.connect(self._speaking)
         lay.addWidget(av)
         col = QVBoxLayout()
         col.setSpacing(0)
@@ -34,10 +36,10 @@ class MemberRow(QFrame):
         st = m["state"]
         sub = ""
         if st.get("streaming"):
-            sub = "🔴 Ведёт трансляцию"
+            sub = "В эфире"
         elif st.get("voice"):
             ch = core.store.channel(st["voice"])
-            sub = f"🔊 {ch['name']}" if ch else ""
+            sub = f"Голос · {ch['name']}" if ch else ""
         if sub and m["online"]:
             s = QLabel(sub)
             s.setProperty("role", "hint")
@@ -50,11 +52,12 @@ class MemberRow(QFrame):
         if self.uid != self.core.me:
             self.on_dm(self.uid)
 
+    def _speaking(self, uid, on):
+        if uid == self.uid:
+            self.av.set_speaking(on)
+
     def contextMenuEvent(self, e):
-        if self.uid != self.core.me:
-            m = QMenu(self)
-            m.addAction(icons.icon("at", T.c["text"], 16), "Написать лично", lambda: self.on_dm(self.uid))
-            m.exec(e.globalPos())
+        self.window().sidebar.member_menu(self.uid, e.globalPos())
 
 
 class MemberList(QWidget):
@@ -90,7 +93,7 @@ class MemberList(QWidget):
         members = self.core.members()
         online = [m for m in members if m["online"]]
         offline = [m for m in members if not m["online"]]
-        for title, group in ((f"В СЕТИ — {len(online)}", online), (f"НЕ В СЕТИ — {len(offline)}", offline)):
+        for title, group in ((f"В СЕТИ – {len(online)}", online), (f"НЕ В СЕТИ – {len(offline)}", offline)):
             if not group:
                 continue
             cap = QLabel(title)

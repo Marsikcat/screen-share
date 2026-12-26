@@ -25,7 +25,7 @@ class ChannelItem(QFrame):
         self.mentions = 0
         self._hover = False
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(T.px(34))
+        self.setFixedHeight(T.px(37))
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 0, 8, 0)
         lay.setSpacing(6)
@@ -59,8 +59,9 @@ class ChannelItem(QFrame):
         c = T.c
         bright = self.selected or self.unread or self._hover
         fg = c["header"] if (self.selected or self.unread) else (c["text"] if self._hover else c["muted"])
-        bg = c["active"] if self.selected else (c["hover"] if self._hover else "transparent")
-        self.setStyleSheet(f"ChannelItem {{ background: {bg}; border-radius: 4px; }}")
+        bg = c["accent_soft"] if self.selected else (c["hover"] if self._hover else "transparent")
+        edge = c["accent"] if self.selected else "transparent"
+        self.setStyleSheet(f"ChannelItem {{ background: {bg}; border-radius: 9px; border-left: 3px solid {edge}; }}")
         self.name.setStyleSheet(f"color: {fg}; font-weight: {600 if bright else 500};")
         if self.kind != "dm":
             self.icon.setPixmap(icons.pixmap("hash" if self.kind == "text" else "volume",
@@ -156,6 +157,12 @@ class Sidebar(QWidget):
         self.room.setStyleSheet(f"color: {T.c['header']}; font-weight: 700; font-size: {T.px(11)}pt;")
         chev = QLabel()
         chev.setPixmap(icons.pixmap("chevron_down", T.c["header"], 18))
+        mark = QLabel()
+        mark.setAlignment(Qt.AlignCenter)
+        mark.setFixedSize(28, 28)
+        mark.setStyleSheet(f"background: {T.c['accent']}; border-radius: 9px;")
+        mark.setPixmap(icons.pixmap("wave", "#ffffff", 20))
+        h.addWidget(mark)
         h.addWidget(self.room, 1)
         h.addWidget(chev)
         self.header.mousePressEvent = lambda e: self.room_menu()
@@ -310,6 +317,11 @@ class Sidebar(QWidget):
         core = self.core
         m = QMenu(self)
         if uid != core.me:
+            samples = core.mesh.history.get(uid)
+            name = core.name_of(uid)
+            delay = samples[-1]["rtt"] if samples else None
+            m.addAction(f"{name} · {delay:.0f} мс" if delay is not None else name).setEnabled(False)
+            m.aboutToHide.connect(core.s.save)
             st = core.states.get(uid, {})
             if st.get("streaming"):
                 if core.viewer.uid == uid:
@@ -361,7 +373,7 @@ class Sidebar(QWidget):
         top = QHBoxLayout()
         info = QVBoxLayout()
         info.setSpacing(0)
-        self.vp_status = QLabel("Голосовая связь подключена")
+        self.vp_status = QLabel("На связи")
         self.vp_status.setStyleSheet(f"color: {T.c['green']}; font-weight: 700; font-size: {T.px(9)}pt;")
         self.vp_channel = QLabel()
         self.vp_channel.setProperty("role", "hint")
@@ -425,11 +437,15 @@ class Sidebar(QWidget):
 
     def update_stream_line(self):
         """While we are streaming: viewers and the real bitrate, so it is clear it is live."""
+        if self.core.my_voice:
+            delays = [h[-1]["rtt"] for uid, h in self.core.mesh.history.items()
+                      if h and uid in self.core.voice.allowed and h[-1]["rtt"] is not None]
+            self.vp_status.setText(f"На связи · {max(delays):.0f} мс" if delays else "На связи")
         if not self.core.sender.running:
             return
         who = self.core.watcher_names(2)
         rate = f"{self.core.sender.bitrate():.1f}".replace(".", ",")
-        self.vp_stream.setText(f"В эфире: {self.core.stream_info}\n"
+        self.vp_stream.setText(f"{self.core.stream_info} · {self.core.sender.encoder_label}\n"
                                f"{'Смотрят: ' + who if who else 'Никто не смотрит'}  ·  {rate} Мбит/с")
         self.vp_stream.setVisible(True)
 

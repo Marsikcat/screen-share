@@ -163,9 +163,27 @@ class Peer:
         self.outgoing = outgoing
         self.hello = {}
         self.queue = asyncio.Queue()
+        self.slots = threading.BoundedSemaphore(6)
+        self.voice_until = 0.0
+        self.last_stats = None
         self.tasks = []
         self.replaced = False
         self.closed = False
+
+    def sample(self, now):
+        data = self.conn.stats()
+        prev, self.last_stats = self.last_stats, (now, data)
+        state = self.path()
+        up = down = loss = 0.0
+        if prev is not None:
+            t, old = prev
+            scale = 8 / max(0.1, now - t) / 1e6
+            up = max(0, data.udp_tx_bytes - old.udp_tx_bytes) * scale
+            down = max(0, data.udp_rx_bytes - old.udp_rx_bytes) * scale
+            sent = data.udp_tx_datagrams - old.udp_tx_datagrams
+            lost = data.lost_packets - old.lost_packets
+            loss = max(0, min(100, 100 * lost / sent)) if sent > 0 else 0
+        return dict(rtt=state["rtt"], relay=state["via_relay"], up=up, down=down, loss=loss)
 
     def path(self):
         """The path in use: via_relay (bool), via (remote address), rtt (ms)."""
@@ -219,6 +237,10 @@ class OutStream:
             return
         try:
             stream = await peer.conn.open_uni()
+            if hasattr(stream, "set_priority"):
+                await stream.set_priority(-1)
+            if self.chunks:
+                self.wake.set()
             if self.header:
                 await stream.write_all(self.header)
             while not self.closed:
@@ -227,7 +249,8 @@ class OutStream:
                 while True:
                     with self.lock:
                         batch, n = [], 0
-                        while self.chunks and n < 64 * 1024:
+                        limit = 12 * 1024 if time.monotonic() < peer.voice_until else 64 * 1024
+                        while self.chunks and n < limit:
                             c = self.chunks.popleft()
                             batch.append(c)
                             n += len(c)
@@ -235,6 +258,7 @@ class OutStream:
                     if not batch:
                         break
                     await stream.write_all(b"".join(batch))
+                    await asyncio.sleep(0)
             await stream.finish()
         except Exception:
             self.failed = not self.closed
@@ -255,6 +279,7 @@ class Mesh(QObject):
         self.hello_fn = hello_fn
         self.lock = threading.RLock()
         self.peers_map = {}
+        self.history = {}
         self.seen = {}               # LAN announcements: uid -> {ip, port, name, first, last}
         self.dialing = set()
         self.attempts = {}           # uid -> (last attempt, relay rotation index)
@@ -449,6 +474,7 @@ class Mesh(QObject):
                 old.replaced = True
                 old.conn.close(0, b"duplicate")
             self.peers_map[peer.uid] = peer
+            self.attempts.pop(peer.uid, None)
         peer.tasks = [self._spawn(c) for c in (
             self._read_lines(peer, reader), self._write_lines(peer),
             self._read_datagrams(peer), self._accept_streams(peer))]
@@ -495,8 +521,14 @@ class Mesh(QObject):
                 break
             try:
                 await peer.send.write_all(self._line(obj))
+                if obj.get("t") in ("file", "mail") and time.monotonic() < peer.voice_until:
+                    await asyncio.sleep(0.018)
             except Exception:
+                peer.conn.close(1, b"write failed")
                 break
+            finally:
+                if obj.get("t") == "file":
+                    peer.slots.release()
 
     async def _read_datagrams(self, peer):
         while True:
@@ -544,7 +576,13 @@ class Mesh(QObject):
     def send(self, uid, obj):
         peer = self.peers_map.get(uid)
         if peer and self.loop:
+            if obj.get("t") == "file":  # file producer threads only, never block the UI
+                while not peer.slots.acquire(timeout=0.25):
+                    if peer.closed or not self.running:
+                        return False
             self.loop.call_soon_threadsafe(peer.queue.put_nowait, obj)
+            return True
+        return False
 
     def broadcast(self, obj, exclude=None):
         for uid in list(self.peers_map):
@@ -556,6 +594,7 @@ class Mesh(QObject):
         peer = self.peers_map.get(uid)
         if peer:
             try:
+                peer.voice_until = time.monotonic() + 0.25
                 peer.conn.send_datagram(bytes([DGRAM_VOICE]) + data)
             except Exception:
                 pass
@@ -572,6 +611,17 @@ class Mesh(QObject):
         which also asks each connection for its path."""
         peer = self.peers_map.get(uid)
         return peer.hello if peer is not None else {}
+
+    def sample(self):
+        now = time.monotonic()
+        for uid in set(self.history) - set(self.peers_map):
+            del self.history[uid]
+        for uid, peer in list(self.peers_map.items()):
+            try:
+                current = peer.sample(now)
+            except Exception:
+                continue
+            self.history.setdefault(uid, collections.deque(maxlen=60)).append(current)
 
     def peers(self):
         with self.lock:
@@ -609,7 +659,7 @@ class Mesh(QObject):
                 if uid in self.peers_map or uid in self.dialing or info.get("room") != room:
                     continue
                 last, idx = self.attempts.get(uid, (0, 0))
-                if now - last < 25:
+                if now - last < min(25, 2 ** min(idx, 5)):
                     continue
                 # try the relay it last used, then rotate through the others
                 relays = [info.get("relay")] + [r for r in self.relays if r != info.get("relay")]

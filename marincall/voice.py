@@ -444,7 +444,7 @@ class VoiceEngine(QObject):
             mix *= self.s["output_volume"] / 100.0
         share = self._pull_stream(frames)
         if share is not None and not self.s["deafened"]:
-            share *= self.s["output_volume"] / 100.0 * self.s.get("stream_volume", 100) / 100.0
+            share *= self.s.get("stream_volume", 100) / 100.0
         else:
             share = None
         for fx in list(self._fx):

@@ -1,0 +1,102 @@
+"""Run each DPI in its own Qt process, without a desktop, microphone or network."""
+import os
+import secrets
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+
+@pytest.mark.parametrize(("scale", "theme"), [("1", "dark"), ("1.25", "light"), ("1.5", "dark")])
+def test_compact_layout(scale, theme):
+    with tempfile.TemporaryDirectory() as folder:
+        env = dict(os.environ, APPDATA=folder, QT_QPA_PLATFORM="offscreen", QT_SCALE_FACTOR=scale,
+                   QT_QPA_FONTDIR=str(Path(os.environ["SystemRoot"]) / "Fonts"),
+                   MOYDISCORD_NO_LAN="1", MOYDISCORD_INSTANCE="19")
+        result = subprocess.run([sys.executable, str(Path(__file__).resolve()), theme],
+                                cwd=Path(__file__).resolve().parents[1], env=env,
+                                capture_output=True, timeout=40)
+        assert result.returncode == 0 and b"Traceback" not in result.stderr, result.stderr.decode(errors="replace")
+
+
+def check_layout(style):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from marincall import appaudio, stream
+    from marincall.config import Settings
+    from marincall.core import Core
+    from marincall.ui import theme
+    from marincall.ui.mainwindow import MainWindow
+    from marincall.ui.shareaudio import AudioPicker
+
+    app = QApplication([])
+    s = Settings()
+    s.update(name="Алиса", room_secret=secrets.token_hex(32), theme=style, check_updates=False,
+             hotkeys_global=False, network_mode="lan", sounds=False)
+    theme.apply(app, s)
+    core = Core(s)
+    cid = core.my_voice = core.store.channel_list("voice")[0]["id"]
+    for i, name in enumerate(("Борис", "Вика")):
+        uid = str(i+1) * 64
+        core.mesh.peers_map[uid] = SimpleNamespace(hello={"name": name}, path=lambda: {})
+        core.states[uid] = dict(voice=cid)
+    core.sender.running = True
+    with patch.object(MainWindow, "_make_tray", return_value=None), \
+            patch("marincall.ui.mainwindow.HotkeyManager.start"), \
+            patch.object(stream, "list_audio_devices", return_value=[]), \
+            patch.object(stream.loopback, "available", return_value=True):
+        win = MainWindow(core, app)
+        win.open_channel(cid)
+        win.resize(760, 500)
+        app.processEvents()
+        win.grab()
+        view = win.voiceview
+        tile = view.tiles[core.me]
+        action = tile.share_action
+        assert action.isVisible() and action.height() >= 30
+        assert action.fontMetrics().horizontalAdvance(action.text()) + 8 < action.width()
+        assert tile.rect().contains(action.geometry())
+        assert not win.members.isVisible()
+        assert all(b.height() <= 40 for b in view.buttons)
+        assert view.audio_btn.isVisible()
+        win.open_settings("stream")
+        app.processEvents()
+        win.grab()
+        assert win.settings_view.scroll.horizontalScrollBar().maximum() == 0
+        win.open_settings("appearance")
+        win.settings_view._set("theme", "light" if style == "dark" else "dark", restyle=True)
+        app.processEvents()
+        win.close_settings()
+        win.resize(1280, 760)
+        app.processEvents()
+        assert theme.T.light == (style == "dark")
+        assert win.members.isVisible() and win.current == cid
+
+        apps = {n: dict(name=f"Test{n}", pid=n, birth=10**17+n, path=sys.executable)
+                for n in range(1, 6)}
+        with patch.object(stream, "list_windows", return_value=[]), \
+                patch.object(appaudio, "applications", side_effect=lambda w: {n: n == 1 for n in apps}), \
+                patch.object(appaudio, "process", side_effect=apps.get):
+            dlg = AudioPicker(win, "apps", [])
+            for item in dlg.rows.values():
+                item.setCheckState(Qt.Checked)
+            assert len(dlg.chosen) == 4 and dlg.chosen[1]["birth"] == apps[1]["birth"]
+            dlg.search.setText("test1")
+            assert not dlg.rows[1].isHidden() and dlg.rows[2].isHidden()
+            apps.pop(1)
+            dlg._refresh()
+            assert 1 not in dlg.chosen and len(dlg.chosen) == 3
+            dlg.close()
+        win.hide()
+        core.sender.running = False
+        app.processEvents()
+
+
+if __name__ == "__main__":
+    check_layout(sys.argv[1])

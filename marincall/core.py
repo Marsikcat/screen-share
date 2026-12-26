@@ -115,6 +115,8 @@ class Core(QObject):
         self._mail_save = QTimer(self, singleShot=True, interval=1500, timeout=self.mail.save)
         self._mail_clock = 0
 
+        from .party import Party
+        self.party = Party(self)
         self._timer = QTimer(self, interval=1000, timeout=self._tick)
 
     def start(self):
@@ -132,6 +134,8 @@ class Core(QObject):
             self._publish("avatar", file=self.s.get("avatar") or "")
 
     def shutdown(self):
+        self._timer.stop()
+        self.party.leave()
         self.preview.stop()
         self.sender.stop()
         self.camera.stop()
@@ -680,6 +684,9 @@ class Core(QObject):
                 self.voice.play("peer_join")
             elif was_here and not is_here:
                 self.voice.play("peer_leave")
+        if uid in self.watchers and state.get("voice") != self.my_voice:
+            self.watchers.discard(uid)
+            self.sender.set_viewers(self._watcher_uids())
         if old.get("streaming") and not state.get("streaming"):
             if self._want_watch == uid and not gone:
                 self._want_watch = None             # a lost connection: we pick it up again
@@ -693,7 +700,9 @@ class Core(QObject):
 
     def _on_received(self, uid, msg):
         t = msg.get("t")
-        if t == "hello":
+        if t == "party":
+            self.party.receive(uid, msg)
+        elif t == "hello":
             self._set_state(uid, msg.get("state") or {})
         elif t == "vv" and isinstance(msg.get("v"), dict):
             missing = self.store.missing_for(msg["v"])
@@ -754,6 +763,9 @@ class Core(QObject):
             if again:                       # asked again: their picture stalled — a fresh stream
                 self.camera.restart_viewer(uid)
         elif t == "watch":
+            if msg.get("on") and (not self.sender.running or not self.my_voice or
+                                  self.states.get(uid, {}).get("voice") != self.my_voice):
+                return
             again = bool(msg.get("on")) and uid in self.watchers
             (self.watchers.add if msg.get("on") else self.watchers.discard)(uid)
             self.sender.set_viewers(self._watcher_uids())
@@ -1103,6 +1115,8 @@ class Core(QObject):
                 self.members_changed.emit()
         if self._idle_check == 0 and self.downloads:
             self._check_downloads()
+        self.party.tick()
+        self.mesh.sample()
         self._heal_streams()
         self._mail_clock += 1
         if self._mail_clock >= 3600:
@@ -1262,10 +1276,11 @@ class Core(QObject):
             self.toast.emit("Сначала зайдите в голосовой канал", "error")
             return
         ok = self.sender.start(source, self.s["stream_quality"], self.s["stream_encoder"],
-                               self.s["stream_audio"])
+                               self.s["stream_audio"], self.s["stream_codec"],
+                               self.s["stream_adaptive"], self.s["stream_idle"])
         if ok:
             self.sender.set_viewers(self._watcher_uids())
-            self.stream_info = f"{source['label']} · {self.sender.encoder_label}"
+            self.stream_info = source["label"]
             self.preview.start(source)
             self.voice.play("stream")
         self._broadcast_state()
@@ -1279,6 +1294,9 @@ class Core(QObject):
             self.stream_changed.emit()
 
     def _on_stream_stopped(self, reason):
+        if self.sender.running:
+            return
+        self.sender.stop()
         if reason:
             self.toast.emit(reason, "error")
         self.preview.stop()
@@ -1295,9 +1313,13 @@ class Core(QObject):
         return shown + (f" и ещё {len(names) - limit}" if len(names) > limit else "")
 
     def _watcher_uids(self):
-        return [u for u in self.watchers if u in self.mesh.peers_map]
+        return [u for u in self.watchers if u in self.mesh.peers_map and self.my_voice
+                and self.states.get(u, {}).get("voice") == self.my_voice]
 
     def watch(self, uid):
+        if not self.my_voice or self.states.get(uid, {}).get("voice") != self.my_voice:
+            self.toast.emit("Сначала войдите в голосовой канал автора трансляции", "info")
+            return
         if self.viewer.uid:
             self.unwatch()
         self._want_watch = uid
@@ -1480,9 +1502,10 @@ class Core(QObject):
                 off = 0
                 while True:
                     chunk = f.read(FILE_CHUNK)
-                    self.mesh.send(uid, {"t": "file", "id": fid, "off": off, "size": size,
+                    if self.mesh.send(uid, {"t": "file", "id": fid, "off": off, "size": size,
                                          "data": base64.b64encode(chunk).decode(),
-                                         "end": off + len(chunk) >= size})
+                                         "end": off + len(chunk) >= size}) is False:
+                        break
                     off += len(chunk)
                     if off >= size:
                         break

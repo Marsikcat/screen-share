@@ -94,6 +94,7 @@ PATHS.update({                    # FILL: these are painted solid, in the icon's
     "link": '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>'
             '<path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
 })
+PATHS["wave"] = '<path d="M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4" stroke-width="2.8"/>'
 PATHS["video"] = ('<path d="m16 13 5.22 3.48a.5.5 0 0 0 .78-.42V7.87a.5.5 0 0 0-.75-.43L16 10.5"/>'
                   '<rect x="2" y="6" width="14" height="12" rx="2"/>')
 PATHS["video_off"] = PATHS["video"] + SLASH

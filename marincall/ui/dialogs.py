@@ -133,7 +133,7 @@ class QuickSwitcher(Dialog):
         self.list.setMinimumHeight(300)
         self.v.addWidget(self.edit)
         self.v.addWidget(self.list)
-        self.v.addWidget(label("↑ ↓ — выбор   ·   Enter — перейти   ·   Esc — закрыть", "hint"))
+        self.v.addWidget(label("↑ ↓ – выбор   ·   Enter – перейти   ·   Esc – закрыть", "hint"))
         self.edit.textChanged.connect(self._fill)
         self.edit.returnPressed.connect(self._go)
         self.list.itemActivated.connect(lambda _: self._go())
@@ -193,7 +193,7 @@ def pick_member(parent, core):
         item.setData(Qt.UserRole, m["uid"])
         lst.addItem(item)
     if not lst.count():
-        lst.addItem("В комнате пока никого — пригласите друга")
+        lst.addItem("В комнате пока никого – пригласите друга")
     lst.setCurrentRow(0)
     d.v.addWidget(lst)
     ok = d.buttons("Написать")
@@ -225,7 +225,7 @@ class ShortcutsHelp(Dialog):
             grid.setColumnStretch(1, 1)
             return grid
 
-        self.v.addWidget(label("ГЛОБАЛЬНЫЕ — РАБОТАЮТ И В ИГРАХ", "caption"))
+        self.v.addWidget(label("ГЛОБАЛЬНЫЕ – РАБОТАЮТ И В ИГРАХ", "caption"))
         bound = settings["hotkeys"]
         self.v.addLayout(table([(hotkeys.describe(bound.get(a)) if bound.get(a) else "", title)
                                 for a, (title, _) in hotkeys.ACTIONS.items()]))
@@ -243,7 +243,7 @@ class InviteDialog(Dialog):
         super().__init__(parent, "Пригласить друга", width=520)
         from PySide6.QtWidgets import QApplication, QPlainTextEdit
         code = core.create_invite()
-        self.v.addWidget(label("Отправьте этот код другу — например, в Telegram. Друг вставит его в "
+        self.v.addWidget(label("Отправьте этот код другу – например, в Telegram. Друг вставит его в "
                                "«Присоединиться по коду» и попадёт в комнату «" + core.room_name() + "», "
                                "даже если он в другом городе.", "muted", wrap=True))
         box = QPlainTextEdit(code)
@@ -252,9 +252,9 @@ class InviteDialog(Dialog):
         box.setStyleSheet("font-family: Consolas;")
         self.v.addWidget(box)
         if core.s["network_mode"] != "internet":
-            self.v.addWidget(label("Сейчас включён режим «только локальная сеть» — по коду смогут "
+            self.v.addWidget(label("Сейчас включён режим «только локальная сеть» – по коду смогут "
                                    "войти только из вашей сети.", "hint", wrap=True))
-        self.v.addWidget(label("Код открывает доступ к комнате — не публикуйте его в открытых чатах.",
+        self.v.addWidget(label("Код открывает доступ к комнате – не публикуйте его в открытых чатах.",
                                "hint", wrap=True))
         ok = self.buttons("Скопировать и закрыть", cancel=False)
         ok.clicked.connect(lambda: QApplication.clipboard().setText(code))
@@ -290,7 +290,7 @@ class JoinDialog(Dialog):
             return
         self.accept()
         if restart:
-            self.win.toast("Переходим в комнату из приглашения — перезапуск…")
+            self.win.toast("Переходим в комнату из приглашения – перезапуск…")
             from PySide6.QtCore import QTimer
             QTimer.singleShot(800, self.win.restart)
         else:

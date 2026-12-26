@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QSizePolicy, QV
 from .. import audio, video
 from . import icons
 from .theme import T
-from .widgets import IconButton, human_size
+from .widgets import IconButton, human_size, button
 
 CHAT_BOX = (420, 320)
 
@@ -233,13 +233,14 @@ class VideoSurface(QWidget):
         self.compact, self.radius = compact, radius
         self.playback = None
         self._loading = False
-        self._resume_at = 0.0               # where it stopped when it was scrolled away / hidden
+        self._resume_at = core.s.get("video_positions", {}).get(meta["id"], 0.0)
+        self._saved_at = 0
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_OpaquePaintEvent, False)
         self.bar = QWidget(self)
         self.bar.setObjectName("VideoBar")
-        self.bar.setStyleSheet("#VideoBar { background: rgba(0, 0, 0, 150); border-radius: 6px; }"
+        self.bar.setStyleSheet("#VideoBar { background: rgba(10, 18, 35, 205); border-radius: 10px; }"
                                "QLabel { color: white; background: transparent; }")
         h = QHBoxLayout(self.bar)
         h.setContentsMargins(6, 2, 8, 2)
@@ -268,7 +269,7 @@ class VideoSurface(QWidget):
             self.pause()
         self._update()
 
-    def start(self, at=0.0):
+    def start(self, at=0.0, paused=False):
         now.take(self)
         pb = self.playback = video.Playback(self.core.voice, self.path, self.info.get("duration") or 0.0)
         pb.target = self._target()
@@ -276,9 +277,11 @@ class VideoSurface(QWidget):
         pb.loading.connect(self._set_loading)
         pb.finished.connect(self._update)
         pb.failed.connect(self._failed)
-        pb.play(at)
+        pb.play(at, paused=paused)
         self.bar.show()
-        self._tick.start()
+        if not paused:
+            self._tick.start()
+        self._update()
 
     def pause(self):
         if self.playback is not None and not self.playback.paused:
@@ -286,11 +289,27 @@ class VideoSurface(QWidget):
         self._tick.stop()
         self._update()
 
+    def _remember(self):
+        if self.playback is None:
+            return
+        positions = self.core.s.setdefault("video_positions", {})
+        pos = self.position()
+        fid = self.meta["id"]
+        positions.pop(fid, None)
+        if 0.5 < pos < (self.info.get("duration") or 0) - 0.2:
+            positions[fid] = round(pos, 2)
+        while len(positions) > 200:
+            del positions[next(iter(positions))]
+        self._resume_at = positions.get(fid, 0.0)
+
     def stop(self):
         if self.playback is not None:
+            self._remember()
             self.playback.stop()
             self.playback = None
         self._tick.stop()
+        if now.surface is self:
+            now.surface = None
 
     def position(self):
         return self.playback.position() if self.playback is not None else 0.0
@@ -312,7 +331,7 @@ class VideoSurface(QWidget):
 
     def _failed(self, text):
         self.stop()
-        self.core.toast.emit("Не получилось показать это видео — откроется в проигрывателе", "error")
+        self.core.toast.emit("Не получилось показать это видео – откроется в проигрывателе", "error")
         from .message import open_file
         open_file(self.core, self.meta)
 
@@ -324,6 +343,11 @@ class VideoSurface(QWidget):
         total = self.info.get("duration") or 0.0
         pos = self.position()
         playing = self.playing()
+        if not playing:
+            self._tick.stop()
+        if not playing or abs(pos - self._saved_at) >= 3:
+            self._remember()
+            self._saved_at = pos
         self.b_play.set_icon("pause" if playing else "play")
         self.time.setText(f"{audio.clock(pos)} / {audio.clock(total)}")
         self.seekbar.value = min(1.0, pos / total) if total else 0.0
@@ -438,7 +462,7 @@ class VideoCard(QWidget):
     def _build(self, info):
         if not info or not info.get("thumb"):
             from .message import open_file
-            card = QLabel(f"🎬  {self.meta['name']} · {human_size(self.meta['size'])} — открыть")
+            card = QLabel(f"🎬  {self.meta['name']} · {human_size(self.meta['size'])} – открыть")
             card.setTextFormat(Qt.PlainText)
             card.setCursor(Qt.PointingHandCursor)
             card.setStyleSheet(f"background: {T.c['side']}; color: {T.c['link']}; border-radius: 8px;"
@@ -450,9 +474,29 @@ class VideoCard(QWidget):
         k = min(CHAT_BOX[0] / max(1, w), CHAT_BOX[1] / max(1, h), 1.0)
         size = (max(240, int(w * k)), max(135, int(h * k)))
         self.surface = VideoSurface(self.core, self.meta, self.path, info, compact=True)
-        self.surface.setFixedSize(*size)
+        self.surface.setMinimumSize(220, size[1])
+        self.surface.setMaximumSize(*size)
+        self.surface.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.surface.expand.connect(self._expand)
-        self.lay.addWidget(self.surface, 0, Qt.AlignLeft)
+        self.lay.addWidget(self.surface)
+        self.together = button("Смотреть вместе", "secondary", self._together)
+        self.together.setIcon(icons.icon("users", T.c["header"], 17))
+        self.lay.addWidget(self.together, 0, Qt.AlignLeft)
+        self.core.party.changed.connect(self._party_label)
+        self._party_label()
+
+    def _party_label(self):
+        p = self.core.party
+        active = p.host and p.cid == self.msg["ch"]
+        queued = [self.msg["id"], self.meta["id"]] in p.queue
+        self.together.setText(("Открыть просмотр" if queued or not p.controls else "Добавить в очередь")
+                              if active else "Смотреть вместе")
+
+    def _together(self):
+        from .party import start_or_add
+        self.surface.pause()
+        start_or_add(self.window(), self.core, self.msg, self.meta,
+                     self.surface.position() if self.surface.playback else self.surface._resume_at)
 
     def _expand(self):
         at = self.surface.position() if self.surface else 0.0
@@ -672,7 +716,7 @@ class MediaViewer(QWidget):
                 w.setAlignment(Qt.AlignCenter)
                 probes().done.connect(self._probed)
             elif not info:
-                w = QLabel("Это видео здесь не показать — кнопка с глазом откроет его в проигрывателе")
+                w = QLabel("Это видео здесь не показать – кнопка с глазом откроет его в проигрывателе")
                 w.setAlignment(Qt.AlignCenter)
             else:
                 w = VideoSurface(self.core, meta, path, info, compact=False, radius=0)
@@ -694,9 +738,7 @@ class MediaViewer(QWidget):
 
     def _start_video(self, surface, at, go):
         try:
-            surface.start(at)
-            if not go:
-                surface.pause()
+            surface.start(at, paused=not go)
         except RuntimeError:
             pass
 

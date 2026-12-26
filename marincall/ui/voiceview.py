@@ -6,13 +6,14 @@ import threading
 from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
-                               QLabel, QListWidget, QListWidgetItem, QMenu, QSlider, QStackedWidget,
+                               QLabel, QListWidget, QListWidgetItem, QMenu, QScrollArea, QSlider, QStackedWidget,
                                QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
 from .. import stream
 from . import icons, theme
 from .theme import T, mix
 from .widgets import Avatar, button, label
+from .shareaudio import AudioPicker, change_audio
 
 SMALL = (200, 112)              # participant tiles under the stream you watch
 BADGE = "background: rgba(0,0,0,0.55); color: white; border-radius: 4px; padding: 3px 8px; font-weight: 600;"
@@ -76,6 +77,7 @@ class Tile(QFrame):
         self.preview = None          # live thumbnail of our own screen share
         self.frame = None            # the picture of the stream we watch (mode "watch")
         self.cam = None              # the person's camera, if it is on
+        self.share_action = None
         self.stats = None
         self.speaking = self.core.is_speaking(uid) and not m["state"].get("muted")
         st = m["state"]
@@ -99,6 +101,7 @@ class Tile(QFrame):
                 b.setIconSize(QSize(18, 18))
                 b.setFixedSize(30, 30)
                 b.setToolTip(tip)
+                b.setAccessibleName(tip)
                 b.setCursor(Qt.PointingHandCursor)
                 b.setStyleSheet("QToolButton { background: rgba(0,0,0,0.55); border: none; border-radius: 4px; }"
                                 "QToolButton:hover { background: rgba(0,0,0,0.8); }")
@@ -130,6 +133,7 @@ class Tile(QFrame):
                 b = button("Остановить трансляцию", "danger", self.core.stop_stream)
             else:
                 b = button("Смотреть трансляцию", None, lambda: self.core.watch(uid))
+            self.share_action = b
             row.addWidget(b)
             row.addStretch(1)
             lay.addLayout(row)
@@ -181,7 +185,9 @@ class Tile(QFrame):
             rate = self.core.sender.bitrate()
             names = self.core.watcher_names()
             who = f"смотрят: {names}" if names else "никто не смотрит"
-            self.stats.setText(f"{who}   ·   {rate:.1f} Мбит/с".replace(".", ","))
+            caption = f"{who} · {rate:.1f} Мбит/с".replace(".", ",")
+            self.stats.setText(self.stats.fontMetrics().elidedText(caption, Qt.ElideMiddle, max(120, self.width() - 52)))
+            self.stats.setToolTip(caption)
 
     def paintEvent(self, e):
         self._paint(e)
@@ -247,6 +253,17 @@ class Tile(QFrame):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        if self.share_action is not None:
+            small = self.height() < T.px(210) or self.width() < T.px(315)
+            mine = self.uid == self.core.me
+            self.avatar.setVisible(not small and not mine and self.cam is None)
+            if self.stats is not None:
+                self.stats.setVisible(not small)
+            self.share_action.setText(("Остановить" if mine else "Смотреть") +
+                                      ("" if small else " трансляцию"))
+            self.share_action.setMinimumHeight(30)
+            self.share_action.setStyleSheet("padding: 4px 10px;" if small else "")
+            self.layout().setSpacing(1 if small else 6)
         if self.mode == "watch":
             self.view.update_target()
         else:                                   # the camera picture is made to fit the tile
@@ -262,6 +279,8 @@ class Tile(QFrame):
     def contextMenuEvent(self, e):
         if self.mode == "watch":
             self.view.stream_menu(e.globalPos())
+        else:
+            self.window().sidebar.member_menu(self.uid, e.globalPos())
 
 
 class StreamWindow(QWidget):
@@ -299,7 +318,7 @@ class StreamWindow(QWidget):
         self._cursor_timer.start()
 
     def keyPressEvent(self, e):
-        if e.key() in (Qt.Key_Escape, Qt.Key_F, 0x410):     # 0x410: «А» — F on the Russian layout
+        if e.key() in (Qt.Key_Escape, Qt.Key_F, 0x410):     # 0x410: «А» – F on the Russian layout
             self.close()
         else:
             super().keyPressEvent(e)
@@ -329,7 +348,7 @@ class MiniPlayer(QFrame):
         self._corner = None             # offset from the bottom-right corner, kept on resize
         self.setFixedSize(self.W, self.H)
         self.setCursor(Qt.OpenHandCursor)
-        self.setToolTip("Двойной щелчок — вернуться к трансляции, перетащите, чтобы подвинуть")
+        self.setToolTip("Двойной щелчок – вернуться к трансляции, перетащите, чтобы подвинуть")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
         top = QHBoxLayout()
@@ -454,6 +473,10 @@ class VoiceView(QWidget):
         h.addWidget(ic)
         h.addWidget(self.title)
         h.addStretch(1)
+        self.connection = button("Связь", "secondary", self._diagnostics)
+        h.addWidget(self.connection)
+        self.audio_btn = button("Звук эфира", "secondary", lambda: change_audio(self, core.sender))
+        h.addWidget(self.audio_btn)
         self.sound_note = QLabel()
         self.sound_note.setStyleSheet(f"color: {T.c['text']}; background: {T.c['side']}; border-radius: 10px;"
                                       f"padding: 3px 10px;")
@@ -478,7 +501,8 @@ class VoiceView(QWidget):
         self.controls.setStyleSheet(f"#VoiceControls {{ background: {stage_bg}; }}")
         c = QHBoxLayout(self.controls)
         c.setContentsMargins(0, 8, 0, 20)
-        c.setSpacing(14)
+        c.setSpacing(9)
+        self.buttons = []
         c.addStretch(1)
         self.b_mic = self._round("mic", "Микрофон", core.toggle_mute)
         self.b_cam = self._round("video", "Камера", core.toggle_camera)
@@ -488,6 +512,7 @@ class VoiceView(QWidget):
         self.b_leave = self._round("phone_off", "Отключиться", core.leave_voice, danger=True)
         for b in (self.b_mic, self.b_deaf, self.b_cam, self.b_share, self.b_sound, self.b_leave):
             c.addWidget(b)
+            self.buttons.append(b)
         c.addStretch(1)
         lay.addWidget(self.controls)
 
@@ -502,9 +527,21 @@ class VoiceView(QWidget):
         self._stats_timer = QTimer(self, interval=1000, timeout=self._update_stats)
         self._stats_timer.start()
 
+    def _diagnostics(self):
+        from .diagnostics import Diagnostics
+        Diagnostics(self.core, self).exec()
+
+    def _compact(self):
+        small = self.core.s.get("compact_voice") or self.width() < 560 or self.height() < 470
+        for b in self.buttons:
+            size = 38 if small else 52
+            b.setFixedSize(size, size)
+            b.setIconSize(QSize(19, 19) if small else QSize(23, 23))
+
     def _round(self, name, tip, fn, danger=False):
         b = QToolButton()
         b.setToolTip(tip)
+        b.setAccessibleName(tip)
         b.setCursor(Qt.PointingHandCursor)
         b.setFixedSize(56, 56)
         b.setIconSize(QSize(24, 24))
@@ -515,7 +552,9 @@ class VoiceView(QWidget):
     def _paint_round(self, b, name, active, lit=False):
         bg = T.c["red"] if (b._danger or active) else (T.c["green"] if lit else T.c["active"])
         b.setIcon(icons.icon(name, "white" if (b._danger or active or lit) else T.c["header"], 24))
-        b.setStyleSheet(f"QToolButton {{ background: {bg}; border: none; border-radius: 28px; }}"
+        b.setStyleSheet(f"QToolButton {{ background: {bg}; border: 2px solid transparent; border-radius: 17px; }}"
+                        f"QToolButton:focus {{ border-color: {T.c['accent']}; }}"
+                        f"QToolButton:pressed {{ background: {T.c['rail']}; }}"
                         f"QToolButton:hover {{ background: {mix(bg, '#ffffff', 0.12)}; }}")
 
     def _soundboard(self):
@@ -599,6 +638,9 @@ class VoiceView(QWidget):
             self._size_tiles()
             self.grid.addStretch(1)
         self.controls.setVisible(joined)
+        self.audio_btn.setVisible(joined and self.core.sender.running)
+        self._compact()
+        self._update_stats()
         s = self.core.s
         self._paint_round(self.b_mic, "mic_off" if s["muted"] or s["deafened"] else "mic",
                           s["muted"] or s["deafened"])
@@ -620,6 +662,10 @@ class VoiceView(QWidget):
         if self.big is not None:
             others = len(self.tiles) - 1
             w_avail = self.stage.width() - 48
+            thumb = max(96, min(SMALL[0], (w_avail + 10) // max(1, others) - 10))
+            for tile in self.tiles.values():
+                if tile != self.big:
+                    tile.setFixedSize(thumb, max(84, thumb * 9 // 16))
             h_avail = self.stage.height() - 48 - ((SMALL[1] + 12) if others else 0)
             w = int(max(320, min(w_avail, h_avail * 16 / 9)))
             self.big.setFixedSize(w, w * 9 // 16)
@@ -628,12 +674,13 @@ class VoiceView(QWidget):
         rows = math.ceil(len(self.tiles) / cols)
         w_avail = (self.stage.width() - 48 - 12 * (cols - 1)) / cols
         h_avail = (self.stage.height() - 48 - 12 * (rows - 1)) / rows
-        w = int(max(240, min(720, w_avail, h_avail * 16 / 9)))
+        w = int(max(160, min(720, w_avail, h_avail * 16 / 9)))
         for t in self.tiles.values():
             t.setFixedSize(w, w * 9 // 16)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._compact()
         self._size_tiles()
 
     # ── the stream you watch ────────────────────────────────────────
@@ -673,7 +720,7 @@ class VoiceView(QWidget):
         if not uid:
             return
         if self.full is None:
-            self.full = StreamWindow(self, f"Трансляция — {self.core.name_of(uid)}")
+            self.full = StreamWindow(self, f"Трансляция – {self.core.name_of(uid)}")
             self.full.set_frame(self.frame)
             screen = self.window().screen()
             if screen:
@@ -787,6 +834,16 @@ class VoiceView(QWidget):
             tile.set_preview(self.preview)
 
     def _update_stats(self):
+        samples = [v[-1] for uid, v in self.core.mesh.history.items()
+                   if v and uid in self.core.voice.allowed and v[-1]["rtt"] is not None]
+        if samples:
+            delay = max(s["rtt"] for s in samples)
+            loss = max(s["loss"] for s in samples)
+            grade = "Хорошая" if delay < 100 and loss < 2 else "Средняя" if delay < 220 and loss < 5 else "Слабая"
+            self.connection.setText(f"{grade} · {delay:.0f} мс")
+            self.connection.setToolTip(f"Максимальная задержка в канале. Потери до {loss:.1f}%")
+        else:
+            self.connection.setText("Диагностика")
         for tile in self.tiles.values():
             if tile.stats is not None:
                 tile.update_stats()
@@ -818,16 +875,15 @@ class SourcePicker(QDialog):
         self.core = core
         self.source = None
         self.setWindowTitle("Демонстрация экрана")
-        self.setMinimumSize(640, 560)
+        self.setMinimumSize(590, 490)
+        self.resize(650, 574)
+        self.apps = []
         self.setStyleSheet(f"QDialog {{ background: {T.c['main']}; }}")
         v = QVBoxLayout(self)
         v.setContentsMargins(24, 20, 24, 20)
         v.setSpacing(12)
         v.addWidget(label("Демонстрация экрана", "h2"))
-        v.addWidget(label("Смотреть смогут все, кто в вашем голосовом канале. Видео идёт напрямую "
-                          "каждому зрителю через FFmpeg" + (" с аппаратным NVENC." if stream.has_nvenc()
-                                                           else " (кодирование на процессоре)."),
-                          "muted", wrap=True))
+        v.addWidget(label("Смотреть смогут участники вашего голосового канала.", "muted", wrap=True))
         tabs = QHBoxLayout()
         self.tab_group = QButtonGroup(self)
         self.pages = QStackedWidget()
@@ -870,7 +926,10 @@ class SourcePicker(QDialog):
             if i == 0:
                 b.setChecked(True)
         grid.setRowStretch(math.ceil(len(self.monitors) / 2), 1)    # thumbnails stay at the top
-        self.pages.addWidget(screens)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setWidget(screens)
+        self.pages.addWidget(area)
         self.win_list = QListWidget()
         self.win_list.setViewMode(QListWidget.IconMode)            # a grid of pictures, as in Discord
         self.win_list.setIconSize(QSize(224, 126))
@@ -912,15 +971,28 @@ class SourcePicker(QDialog):
             self.quality.addItem(q["label"], key)
         self.quality.setCurrentIndex(max(0, self.quality.findData(core.s["stream_quality"])))
         self.audio = QComboBox()
+        self.audio.setMinimumContentsLength(16)
+        self.audio.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         for text, value in stream.audio_choices():
             self.audio.addItem(text, value)
-        self.audio.setCurrentIndex(max(0, self.audio.findData(core.s["stream_audio"])))
+        preferred = core.s["stream_audio"]
+        self._use_window_audio = preferred == stream.APP_AUDIO
+        if self._use_window_audio:
+            preferred = stream.APPS_AUDIO
+        index = self.audio.findData(preferred)
+        self.audio.setCurrentIndex(index if index >= 0 else self.audio.findData(""))
+        self.audio.activated.connect(lambda _: self._pick_apps() if self.audio.currentData() == stream.APPS_AUDIO else None)
         opts.addWidget(label("КАЧЕСТВО", "caption"), 0, 0)
         opts.addWidget(label("ЗВУК ТРАНСЛЯЦИИ", "caption"), 0, 1)
         opts.addWidget(self.quality, 1, 0)
         opts.addWidget(self.audio, 1, 1)
+        self.pick_apps = button("Выбрать", "secondary", self._pick_apps)
+        opts.addWidget(self.pick_apps, 1, 2)
+        self.audio.currentIndexChanged.connect(self._mode)
+        self._mode()
         v.addLayout(opts)
-        hint = label("«Звук компьютера» — всё, что играет на этом ПК, кроме самого MarinCall: зрители слышат игру или видео, но не голоса из канала и не себя. Нужна Windows 10 2004 или новее.", "hint", wrap=True)
+        hint = label("Можно выбрать до четырёх программ. Чтобы поменять их во время показа, "
+                     "нажмите «Звук эфира» в голосовом канале.", "hint", wrap=True)
         v.addWidget(hint)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -968,13 +1040,27 @@ class SourcePicker(QDialog):
         self._closing = True
         super().done(result)
 
+    def _mode(self):
+        self.pick_apps.setVisible(self.audio.currentData() == stream.APPS_AUDIO)
+
+    def _pick_apps(self):
+        dlg = AudioPicker(self, stream.APPS_AUDIO, self.apps, self.pages.currentIndex() == 1)
+        if dlg.exec():
+            self.apps = list(dlg.chosen.values())
+            self.pick_apps.setText(f"Выбрано {len(self.apps)}")
+            self.audio.setCurrentIndex(self.audio.findData(dlg.mode.currentData()))
+            return True
+        return False
+
     def _tab(self, index):
         """A window: its own sound by default (as Discord does); a screen: the whole PC."""
         self.pages.setCurrentIndex(index)
         if index == 1:
             self._load_thumbs()
         current = self.audio.currentData()
-        swap = {stream.SYSTEM_AUDIO: stream.APP_AUDIO} if index == 1 else {stream.APP_AUDIO: stream.SYSTEM_AUDIO}
+        swap = {stream.SYSTEM_AUDIO: stream.APP_AUDIO} if index == 1 else {stream.APP_AUDIO: stream.APPS_AUDIO}
+        if self._use_window_audio and index == 1 and not self.apps:
+            swap[stream.APPS_AUDIO] = stream.APP_AUDIO
         if current in swap and self.audio.findData(swap[current]) >= 0:
             self.audio.setCurrentIndex(self.audio.findData(swap[current]))
 
@@ -987,6 +1073,13 @@ class SourcePicker(QDialog):
             self.source = item.data(Qt.UserRole) if item else None
         if not self.source:
             return
+        if self.audio.currentData() == stream.APPS_AUDIO and not self.apps and not self._pick_apps():
+            return
+        if self.audio.currentData() == stream.APP_AUDIO and not self.source.get("pid"):
+            self.audio.setCurrentIndex(self.audio.findData(stream.APPS_AUDIO))
+            if not self._pick_apps():
+                return
+        self.source = dict(self.source, apps=self.apps)
         self.core.s["stream_quality"] = self.quality.currentData()
         self.core.s["stream_audio"] = self.audio.currentData()
         self.core.s.save()

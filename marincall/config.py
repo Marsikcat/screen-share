@@ -63,7 +63,7 @@ DEFAULTS = {
     "secret_key": "",           # hex ed25519 key: our identity and message signatures
     # appearance
     "theme": "dark",
-    "accent": "#5865f2",
+    "accent": "#3562d6",
     "font_scale": 100,
     # voice
     "input_device": "",         # device name, "" = system default
@@ -85,7 +85,12 @@ DEFAULTS = {
     "local_mutes": [],
     # screen share
     "stream_quality": "1080p60",
-    "stream_encoder": "auto",   # auto | nvenc | cpu
+    "stream_encoder": "auto",
+    "stream_codec": "h264",
+    "stream_adaptive": True,
+    "stream_idle": True,
+    "compact_voice": False,
+    "video_positions": {},
     "stream_audio": "system",   # "system" = the PC minus MarinCall, a dshow device, "" = none
     "stream_volume": 100,       # the sound of streams we watch, percent
     "camera_device": "",        # DirectShow video device for video calls, "" = the first one

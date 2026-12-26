@@ -15,7 +15,7 @@ from .player import RecordBar, Recording
 from .richtext import QUICK_REACTIONS, EmojiPicker
 from .search import MessageCard
 from .theme import T
-from .widgets import Avatar, IconButton, label
+from .widgets import Avatar, IconButton, label, button
 
 PAGE = 80
 GROUP_GAP_MS = 7 * 60 * 1000
@@ -82,7 +82,7 @@ class HoverToolbar(QFrame):
         self.edit.setVisible(mine)
         self.delete.setVisible(mine)
         pinned = w.store.is_pinned(w.msg["id"])
-        self.pin.setToolTip("Открепить" if pinned else "Закрепить — сообщение будет в списке 📌 канала")
+        self.pin.setToolTip("Открепить" if pinned else "Закрепить – сообщение будет в списке 📌 канала")
         self.adjustSize()
         pos = w.mapTo(self.parent(), QPoint(w.width() - self.width() - 20, -14))
         self.move(pos.x(), max(0, pos.y()))
@@ -211,7 +211,7 @@ class MessageList(QScrollArea):
             name = self.core.name_of(peer)
             relays = [u for u in self.core.mesh.peers_map if u != peer and self.core._mail_peer(u)]
             text = (f"🕓 Ждёт доставки: {name} не в сети. Участники комнаты передадут сообщение "
-                    f"в зашифрованном виде — прочитать его они не могут" if relays else
+                    f"в зашифрованном виде – прочитать его они не могут" if relays else
                     f"🕓 Ждёт доставки: {name} не в сети. Уйдёт, когда в сети будет {name} "
                     f"или кто-то из комнаты")
         else:
@@ -429,7 +429,7 @@ class PinsPopup(QFrame):
         core, cid = view.core, view.cid
         pinned = core.store_for(cid).pinned(cid)
         if not pinned:
-            v.addWidget(label("Здесь пока ничего не закреплено. Наведите на сообщение и нажмите 📌 — "
+            v.addWidget(label("Здесь пока ничего не закреплено. Наведите на сообщение и нажмите 📌 – "
                               "оно появится в этом списке у всех.", "hint", wrap=True))
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -582,7 +582,7 @@ class Composer(QWidget):
     def set_placeholder(self, where, offline=False):
         text = f"Написать {where}" if where.startswith("@") else f"Написать в {where}"
         if offline:                 # direct messages travel sealed through the room
-            text += " — не в сети, сообщение доставят через комнату"
+            text += " – не в сети, сообщение доставят через комнату"
         self.input.setPlaceholderText(text)
 
     _restoring = False
@@ -783,6 +783,7 @@ class ChatView(QWidget):
         self.h_topic = QLabel()
         self.h_topic.setStyleSheet(f"color: {T.c['muted']};")
         members = IconButton("users", "Список участников", 22, 34, checkable=True)
+        self.members_button = members
         members.setChecked(True)
         members.clicked.connect(self.members_toggled.emit)
         pins = IconButton("pin", "Закреплённые сообщения", 22, 34)
@@ -797,6 +798,11 @@ class ChatView(QWidget):
         h.addWidget(search)
         h.addWidget(members)
         lay.addWidget(header)
+        self.party_button = button("", "secondary", self._join_party)
+        self.party_button.hide()
+        lay.addWidget(self.party_button)
+        core.party.offers_changed.connect(self._offers)
+        core.party.changed.connect(self._offers)
         self.list = MessageList(self)
         lay.addWidget(self.list, 1)
         self.composer = Composer(self)
@@ -818,6 +824,7 @@ class ChatView(QWidget):
             return
         changed = cid != self.cid
         old, self.cid = self.cid, cid
+        self._offers()
         dm = ch["kind"] == "dm"
         self.h_icon.setPixmap(icons.pixmap("at" if dm else "hash", T.c["muted"], 22))
         self.h_name.setText(ch["name"])
@@ -825,7 +832,7 @@ class ChatView(QWidget):
         if dm:
             version = self.core.peer_version(ch["peer"])
             if version and parse_version(version) < (3, 4):
-                topic = f"у собеседника версия {version} — личные сообщения дойдут, когда он обновится"
+                topic = f"у собеседника версия {version} – личные сообщения дойдут, когда он обновится"
         self.h_topic.setText(topic)
         self.h_sep.setVisible(bool(topic))
         self.composer.set_placeholder(("@" if dm else "#") + ch["name"],
@@ -838,6 +845,28 @@ class ChatView(QWidget):
             self.composer.show_typing(self.core.typers(cid))
         self.core.mark_read(cid)
         self.composer.input.setFocus()
+
+    def _offers(self):
+        p = self.core.party
+        if p.host and p.cid == self.cid:
+            self.party_button.setText(f"Открыть совместный просмотр · Участников {p.count}")
+        else:
+            uid = next((uid for cid, uid in p.offers if cid == self.cid), None)
+            if uid is None:
+                self.party_button.hide()
+                return
+            self.party_button.setText("Смотреть вместе · " + self.core.name_of(uid))
+        self.party_button.show()
+
+    def _join_party(self):
+        from .party import present
+        p = self.core.party
+        if not p.host or p.cid != self.cid:
+            uid = next((uid for cid, uid in p.offers if cid == self.cid), None)
+            if uid:
+                p.join(self.cid, uid)
+        if p.host:
+            present(self.window(), self.core)
 
     def reply_to(self, msg):
         self.composer.reply_to(msg)

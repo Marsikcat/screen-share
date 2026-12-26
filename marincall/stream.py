@@ -2,8 +2,8 @@
 Screen share inside voice channels.
 
 A worker process (streamworker.py — FFmpeg's libraries through PyAV, no ffmpeg.exe)
-captures (DXGI Desktop Duplication for monitors, GDI for windows), encodes with NVENC
-when available and sends MPEG-TS to the app over loopback TCP. The relay feeds one
+captures a monitor via DXGI or a window via WGC/GDI, encodes H.264, HEVC or AV1
+and sends MPEG-TS to the app over loopback TCP. The relay feeds one
 QUIC stream per viewer (iroh: lost packets are retransmitted, it works through NAT,
 and if a viewer's link can't keep up the oldest data is dropped rather than letting
 delay pile up), so viewers can come and go without restarting the encoder. On the viewer's side
@@ -24,15 +24,16 @@ import subprocess
 import sys
 import threading
 import time
-from fractions import Fraction
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QImage
 
-from . import loopback
+from . import appaudio, loopback
+from .encoding import Quality
 from .config import FROZEN, ROOT
 
 SYSTEM_AUDIO = "system"         # stream_audio value: process loopback without our own sounds
+APPS_AUDIO = "apps"
 APP_AUDIO = "app"               # …only the program whose window is shared
 CAMERA = {"h": 360, "fps": 30, "kbps": 800}      # a webcam in a voice channel
 TEST_CAMERA = "__test__"        # camera_device for tools/screens.py: a test pattern, no hardware
@@ -47,9 +48,6 @@ QUALITY = {
     "1440p60": {"h": 1440, "fps": 60, "kbps": 14000, "label": "1440p · 60 FPS"},
     "source": {"h": None, "fps": 60, "kbps": 16000, "label": "Исходное · 60 FPS"},
 }
-
-_nvenc = None
-
 
 class _BASIC_LIMITS(ctypes.Structure):
     _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
@@ -86,22 +84,6 @@ def _tie_to_us(proc):
         k32.AssignProcessToJobObject(_job, int(proc._handle))
     except (OSError, AttributeError):
         pass
-
-
-def has_nvenc():
-    """Is there an NVIDIA encoder? (opening it fails without a suitable GPU and driver)"""
-    global _nvenc
-    if _nvenc is None:
-        try:
-            import av
-            ctx = av.CodecContext.create("h264_nvenc", "w")
-            ctx.width, ctx.height, ctx.pix_fmt = 640, 480, "yuv420p"
-            ctx.time_base = Fraction(1, 30)
-            ctx.open()
-            _nvenc = True
-        except Exception:
-            _nvenc = False
-    return _nvenc
 
 
 # ── capture sources ─────────────────────────────────────────────────
@@ -166,11 +148,11 @@ def list_monitors():
                      if (o[1], o[2], o[3], o[4]) == (m["left"], m["top"], m["width"], m["height"])), None)
         res.append({"kind": "monitor", "index": i, "left": m["left"], "top": m["top"],
                     "width": m["width"], "height": m["height"], "dxgi": dxgi,
-                    "label": f"Экран {i}  ·  {m['width']}×{m['height']}"})
+                    "label": f"Экран {i} · {m['width']}×{m['height']}"})
     return res
 
 
-def list_windows(exclude_titles=()):
+def list_windows(exclude_titles=(), minimized=False):
     user32 = ctypes.windll.user32
     wins = []
     proto = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
@@ -184,7 +166,7 @@ def list_windows(exclude_titles=()):
         return dwm.DwmGetWindowAttribute(wt.HWND(hwnd), 14, ctypes.byref(value), 4) == 0 and value.value
 
     def cb(hwnd, _):
-        if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd) and not cloaked(hwnd):
+        if user32.IsWindowVisible(hwnd) and (minimized or not user32.IsIconic(hwnd)) and not cloaked(hwnd):
             n = user32.GetWindowTextLengthW(hwnd)
             if n > 0:
                 buf = ctypes.create_unicode_buffer(n + 1)
@@ -254,8 +236,8 @@ class SourcePreview(QObject):
 
     def start(self, source, fps=3, width=520):
         self.stop()
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, args=(source, fps, width), daemon=True)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, args=(source, fps, width, self._stop), daemon=True)
         self._thread.start()
 
     def stop(self):
@@ -270,18 +252,20 @@ class SourcePreview(QObject):
             return {k: source[k] for k in ("left", "top", "width", "height")}
         return window_rect(source["title"], source.get("hwnd"))
 
-    def _loop(self, source, fps, width):
-        if source["kind"] == "window" and source.get("hwnd") and self._window_loop(source, fps, width):
+    def _loop(self, source, fps, width, stop):
+        if source["kind"] not in ("window", "monitor"):
+            return
+        if source["kind"] == "window" and source.get("hwnd") and self._window_loop(source, fps, width, stop):
             return
         try:
             import mss
         except ImportError:
             return
         with mss.MSS() as sct:
-            while not self._stop.is_set():
+            while not stop.is_set():
                 t0 = time.perf_counter()
                 if self.paused:
-                    self._stop.wait(0.25)
+                    stop.wait(0.25)
                     continue
                 try:
                     region = self._region(source)
@@ -292,10 +276,10 @@ class SourcePreview(QObject):
                         self.frame.emit(img.scaledToWidth(width, Qt.SmoothTransformation).copy())
                 except Exception:
                     pass
-                self._stop.wait(max(0.05, 1 / fps - (time.perf_counter() - t0)))
+                stop.wait(max(0.05, 1 / fps - (time.perf_counter() - t0)))
 
 
-    def _window_loop(self, source, fps, width):
+    def _window_loop(self, source, fps, width, stop):
         """A shared window as viewers get it (Windows.Graphics.Capture): right even while a game
         covers it. False if this capture is not available — then the screen region is used."""
         try:
@@ -304,7 +288,7 @@ class SourcePreview(QObject):
         except OSError:
             return False
         try:
-            while not self._stop.is_set():
+            while not stop.is_set():
                 t0 = time.perf_counter()
                 if not self.paused:
                     try:
@@ -315,7 +299,7 @@ class SourcePreview(QObject):
                         h, w = img.shape[:2]
                         q = QImage(img.data, w, h, w * 4, QImage.Format_RGB32)
                         self.frame.emit(q.scaledToWidth(width, Qt.SmoothTransformation).copy())
-                self._stop.wait(max(0.05, 1 / fps - (time.perf_counter() - t0)))
+                stop.wait(max(0.05, 1 / fps - (time.perf_counter() - t0)))
         finally:
             cap.close()
         return True
@@ -325,8 +309,9 @@ def audio_choices():
     """(label, value) for the "sound of the share" lists, the recommended one first."""
     out = []
     if loopback.available():
-        out.append(("Звук компьютера — без голосового чата", SYSTEM_AUDIO))
-        out.append(("Только звук показываемой программы (для окна)", APP_AUDIO))
+        out.append(("Система без MarinCall", SYSTEM_AUDIO))
+        out.append(("Выбранные приложения", APPS_AUDIO))
+        out.append(("Программа из окна", APP_AUDIO))
     out.append(("Без звука", ""))
     out += [(f"Устройство: {name}", name) for name in list_audio_devices()]
     return out
@@ -388,27 +373,61 @@ class StreamSender(QObject):
         self.running = False
         self.encoder_label = ""
         self._conn = None
+        self._listener = None
+        self._control = threading.Lock()
+        self.audio, self.apps, self.source = "", [], {}
+        self.quality, self.adaptive = Quality(), False
         self._err_tail = []
         self._bytes = 0             # for the live bitrate shown to the streamer
         self._mark = (0.0, 0)
         self._rate = 0.0
 
-    def start(self, source, quality, encoder="auto", audio=""):
+    def _audio(self, audio, apps):
+        if audio == APP_AUDIO:
+            pid = self.source.get("pid")
+            apps = [appaudio.process(pid)] if pid and pid != os.getpid() else []
+        if audio in (APP_AUDIO, APPS_AUDIO, SYSTEM_AUDIO) and not loopback.available():
+            self.warning.emit("Захват приложений недоступен. Звук отключён.")
+            audio = ""
+        self.audio = audio
+        self.apps = appaudio.selection(apps) if audio in (APP_AUDIO, APPS_AUDIO) else []
+        if self.apps:
+            tree = appaudio.parents()
+            blocked = set(appaudio.ancestors(os.getpid(), tree))
+            chosen = {a["pid"] for a in self.apps} - blocked
+            self.apps = [a for a in self.apps if a["pid"] in chosen and
+                         not chosen.intersection(appaudio.ancestors(tree.get(a["pid"]), tree))]
+        if audio in (APP_AUDIO, APPS_AUDIO) and not self.apps:
+            self.warning.emit("Нет доступных приложений. Звук отключён.")
+
+    def change_audio(self, audio, apps):
+        self._audio(audio, apps)
+        self._send_control()
+
+    def _send_control(self):
+        with self._control:
+            conn = self._conn
+            if conn and self.running:
+                try:
+                    msg = dict(audio=self.audio, apps=self.apps, level=self.quality.level)
+                    conn.sendall((json.dumps(msg) + "\n").encode())
+                except OSError:
+                    self.warning.emit("Не удалось изменить параметры показа")
+
+    def start(self, source, quality, encoder="auto", audio="", codec="h264", adaptive=True, idle=True):
         self.stop()
         q = quality if isinstance(quality, dict) else QUALITY.get(quality, QUALITY["1080p60"])
-        nvenc = encoder == "nvenc" or (encoder == "auto" and has_nvenc())
-        if audio == APP_AUDIO and not source.get("pid"):
-            audio = SYSTEM_AUDIO                 # a whole screen: there is no single program to pick
-        if audio in (SYSTEM_AUDIO, APP_AUDIO) and not loopback.available():
-            self.warning.emit("Звук компьютера без голосового чата есть только в Windows 10 2004 и новее "
-                              "— трансляция без звука")
-            audio = ""
+        self.source = source
+        self._audio(audio, source.get("apps", []))
+        self.quality, self.adaptive = Quality(), adaptive and not self.header
+        self.encoder_label = "Подготовка…"
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         listener.settimeout(20)
         cfg = {"source": source, "fps": q["fps"], "height": q["h"], "kbps": q["kbps"],
-               "encoder": "nvenc" if nvenc else "x264", "audio": audio,
+               "encoder": encoder, "codec": codec, "audio": self.audio, "apps": self.apps,
+               "control": True, "switchable": not self.header, "idle": idle,
                "port": listener.getsockname()[1], "parent_pid": os.getpid()}
         try:
             self.proc = subprocess.Popen(_worker_command(cfg), stdin=subprocess.DEVNULL,
@@ -418,13 +437,13 @@ class StreamSender(QObject):
             listener.close()
             self.stopped.emit(f"Не удалось запустить трансляцию: {e}")
             return False
+        self._listener = listener
         _tie_to_us(self.proc)
         self.running = True
         self._err_tail = []
         self._bytes, self._mark, self._rate = 0, (0.0, 0), 0.0
-        threading.Thread(target=self._relay_loop, args=(listener,), daemon=True, name="relay").start()
+        threading.Thread(target=self._relay_loop, args=(listener, self.proc), daemon=True, name="relay").start()
         threading.Thread(target=self._watch_proc, args=(self.proc,), daemon=True).start()
-        self.encoder_label = "NVENC" if nvenc else "CPU (x264)"
         return True
 
     def restart_viewer(self, uid):
@@ -438,6 +457,16 @@ class StreamSender(QObject):
         if not self.running:
             return
         now = time.monotonic()
+        if self.adaptive:
+            busy = False
+            for uid, out in list(self.outs.items()):
+                samples = self.mesh.history.get(uid)
+                last = samples[-1] if samples else {}
+                busy |= (out.size > 200000 or out.dropped > getattr(out, "prev_drop", 0)
+                         or last.get("loss", 0) > 3 or (last.get("rtt") or 0) > 260)
+                out.prev_drop = out.dropped
+            if self.quality.update(busy):
+                self._send_control()
         for uid, out in list(self.outs.items()):
             if out.failed and not out.closed and uid in self.mesh.peers_map and now - out.started > 2:
                 self.restart_viewer(uid)
@@ -451,16 +480,20 @@ class StreamSender(QObject):
         for uid in uids - set(self.outs):
             self.outs[uid] = self.mesh.open_stream(uid, header=self.header)
 
-    def _relay_loop(self, listener):
+    def _relay_loop(self, listener, proc):
         try:
             conn, _ = listener.accept()
         except OSError:
             return                              # the worker never came: _watch_proc says why
         finally:
             listener.close()
+        if self.proc is not proc:
+            conn.close()
+            return
         self._conn = conn
+        self._send_control()
         pending = b""
-        while self.running:
+        while self.running and self.proc is proc:
             try:
                 data = conn.recv(256 * 1024)
             except OSError:
@@ -491,11 +524,13 @@ class StreamSender(QObject):
     def _watch_proc(self, proc):
         for raw in iter(proc.stderr.readline, b""):
             line = raw.decode("utf-8", errors="replace").strip()
+            if self.proc is not proc:
+                continue
             if line.startswith("WARN "):
-                self.warning.emit(line[5:] + " — трансляция без звука")
-            elif line.startswith("INFO NVENC"):
-                self.encoder_label = "CPU (x264)"
-            elif line and not line.startswith("OK "):
+                self.warning.emit(line[5:])
+            elif line.startswith("OK "):
+                self.encoder_label = line.split()[-1].upper().replace("_", " · ")
+            elif line and not line.startswith(("INFO ", "Svt[")):
                 self._err_tail = (self._err_tail + [line])[-3:]
         proc.wait()
         if self.proc is proc and self.running:
@@ -505,18 +540,24 @@ class StreamSender(QObject):
     def stop(self):
         was = self.running
         self.running = False
+        listener, self._listener = self._listener, None
+        if listener:
+            listener.close()
         conn, self._conn = self._conn, None
         if conn:
             try:
-                conn.close()                    # the worker sees the socket close and exits
+                conn.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+            finally:
+                conn.close()
         proc, self.proc = self.proc, None
         if proc:
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait()
         self.set_viewers(())
         return was
 
@@ -611,8 +652,14 @@ class VideoDecoder(QObject):
                 self.ended.emit(self)
             return
         video = container.streams.video[0] if container.streams.video else None
+        # FFmpeg stores AV1 in MPEG-TS private PES. Each PES contains a temporal unit.
+        av1 = None
+        if video is None and container.streams.data:
+            video = container.streams.data[0]
+            av1 = av.CodecContext.create("libdav1d", "r")
+            av1.thread_count = 2
         audio = container.streams.audio[0] if container.streams.audio and self.voice else None
-        if video is not None:
+        if video is not None and av1 is None:
             video.thread_type = "SLICE"             # frame threads would add a frame of delay each
         resampler = av.AudioResampler(format="flt", layout="stereo", rate=48000) if audio else None
         from av.video.reformatter import VideoReformatter
@@ -628,12 +675,12 @@ class VideoDecoder(QObject):
                 if packet.size == 0:
                     continue
                 index = packet.stream.index
-                if index == vindex and not keyframe:
+                if index == vindex and not keyframe and av1 is None:
                     if not packet.is_keyframe:
                         continue
                     keyframe = True
                 try:
-                    frames = packet.decode()
+                    frames = av1.decode(packet) if av1 is not None and index == vindex else packet.decode()
                 except av.error.FFmpegError:
                     continue                        # a lost piece: carry on from the next one
                 for frame in frames:

@@ -95,7 +95,7 @@ def open_file(core, meta, save=False):
         from PySide6.QtWidgets import QApplication
         from .dialogs import confirm
         if not confirm(QApplication.activeWindow(), "Запустить программу?",
-                       f"«{name}» — это программа или ярлык: открыв его, вы запустите его на своём "
+                       f"«{name}» – это программа или ярлык: открыв его, вы запустите его на своём "
                        f"компьютере. Делайте это, только если доверяете отправителю и ждали этот файл.",
                        ok="Запустить"):
             return
@@ -155,7 +155,7 @@ class MessageWidget(QFrame):
         self.setAutoFillBackground(True)
         self._set_bg(False)
         self.lay = QHBoxLayout(self)
-        self.lay.setContentsMargins(16, 16 if first else 1, 48, 1)
+        self.lay.setContentsMargins(18, 18 if first else 2, 40, 2)
         self.lay.setSpacing(0)
         self.gutter = QWidget()
         self.gutter.setFixedWidth(56)
@@ -175,7 +175,7 @@ class MessageWidget(QFrame):
         self.body = QWidget()
         self.col = QVBoxLayout(self.body)
         self.col.setContentsMargins(0, 0, 0, 0)
-        self.col.setSpacing(2)
+        self.col.setSpacing(4)
         self.lay.addWidget(self.body, 1)
         self.refresh()
 
@@ -447,7 +447,7 @@ class MessageWidget(QFrame):
         box.save.connect(self._save_edit)
         box.cancel.connect(self._cancel_edit)
         link = T.c["link"]
-        hint = QLabel(f"Esc — <span style='color:{link}'>отмена</span> • Enter — "
+        hint = QLabel(f"Esc – <span style='color:{link}'>отмена</span> • Enter – "
                       f"<span style='color:{link}'>сохранить</span>")
         hint.setProperty("role", "hint")
         self.col.addWidget(box)

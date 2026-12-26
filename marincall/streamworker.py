@@ -3,8 +3,8 @@ The screen-share encoder, in a process of its own: `MarinCall.exe --stream-worke
 
 FFmpeg's own libraries do the work through PyAV — no ffmpeg.exe ships any more:
 DXGI desktop duplication (ddagrab) hands D3D11 frames straight to NVENC on the GPU;
-windows, x264 and scaled shares go through system memory. Sound is either everything
-the PC plays except MarinCall (loopback.py) or a DirectShow device. The MPEG-TS goes to
+windows and scaled shares go through system memory. Sound sources can be switched
+while streaming: system, up to four process trees, a DirectShow device or silence. The MPEG-TS goes to
 a loopback TCP socket the app reads and relays to the viewers.
 
 The same worker sends a webcam (`camera`): DirectShow video, small and steady.
@@ -77,11 +77,25 @@ class Worker:
         self.stopping = threading.Event()
         self.out = self.video = self.audio = None
         self.t0 = 0.0
+        self.level = 0
+        self.inputs = (cfg.get("audio", ""), cfg.get("apps", []))
+
+    def _commands(self, sock):
+        try:
+            with sock.makefile("rb") as control:
+                while line := control.readline(4096):
+                    msg = json.loads(line)
+                    if "audio" in msg:
+                        self.inputs = (msg["audio"], msg.get("apps", []))
+                    if "level" in msg:
+                        self.level = max(0, min(3, int(msg["level"])))
+        finally:
+            self.stopping.set()
 
     # ── inputs ──────────────────────────────────────────────────────
     def _open_video(self):
         import av
-        src, fps, nvenc = self.cfg["source"], self.cfg["fps"], self.cfg["encoder"] == "nvenc"
+        src, fps, nvenc = self.cfg["source"], self.cfg["fps"], self.name.endswith("_nvenc")
         target = self.cfg.get("height")
         if src["kind"] == "test":                       # tools/screens.py: no real screen involved
             return av.open(f"testsrc2=s=1280x720:r={fps}", format="lavfi")
@@ -123,25 +137,15 @@ class Worker:
 
     def _add_video(self, frame):
         cfg, fps = self.cfg, self.cfg["fps"]
-        nvenc = cfg["encoder"] == "nvenc"
+        from .encoding import configure
         w, h = frame.width, frame.height
         target = cfg.get("height")
         if frame.format.name != "d3d11" and target and h > target:
             w, h = w * target / h, target
         self.size = (_even(w), _even(h))
-        vs = self.out.add_stream("h264_nvenc" if nvenc else "libx264", rate=fps)
-        vs.width, vs.height = self.size
-        kbps = cfg["kbps"]
-        common = {"g": str(fps), "maxrate": f"{kbps}k", "bufsize": f"{kbps // 2}k"}
-        if nvenc:
-            # NVENC converts BGRA (and takes D3D11 surfaces) itself
-            vs.pix_fmt = frame.format.name if frame.format.name in ("d3d11", "bgra", "bgr0") else "yuv420p"
-            vs.options = {"preset": "p4", "tune": "ll", "rc": "cbr", "zerolatency": "1", "bf": "0", **common}
-        else:
-            vs.pix_fmt = "yuv420p"
-            vs.options = {"preset": "superfast" if fps >= 60 else "veryfast", "tune": "zerolatency",
-                          **common}
-        vs.bit_rate = kbps * 1000
+        vs = self.out.add_stream(self.name, rate=fps)
+        configure(vs.codec_context, self.name, self.size, fps, cfg["kbps"], frame.format.name)
+        vs.codec_context.open()
         self.video = vs
 
     def _add_audio(self):
@@ -160,7 +164,11 @@ class Worker:
         from av.video.reformatter import VideoReformatter
         vs, fps = self.video, self.cfg["fps"]
         reformat = VideoReformatter()
-        last = -1
+        import av
+        from .encoding import configure
+        last = encoded = -1
+        ctx, level, quiet = vs.codec_context, 0, 0
+        key = -fps
         frames = [first]
         stream = vin.decode(video=0)
         paced = self.cfg["source"]["kind"] in ("test", "camera_test")    # generators, not live
@@ -170,21 +178,51 @@ class Worker:
                 time.sleep(max(0.0, self.t0 + (last + 1) / fps - time.perf_counter()))
             # wall-clock timestamps: the sound runs on the same clock
             pts = max(last + 1, round((time.perf_counter() - self.t0) * fps))
+            last = pts
+            if level != self.level:
+                level = self.level
+                if level == 0:
+                    ctx = vs.codec_context
+                else:
+                    try:
+                        new = av.CodecContext.create(self.name, "w")
+                        rate = int(self.cfg["kbps"] * (0.65 ** level))
+                        configure(new, self.name, self.size, fps, rate, vs.pix_fmt)
+                        new.open()
+                        ctx = new
+                    except Exception:
+                        # Some drivers allow only one session. Frame pacing still adapts.
+                        ctx = vs.codec_context
+                key = -fps
+            stride = (1, 2, 3, 5)[level]
+            if quiet >= fps and self.cfg.get("idle", True) and self.cfg["source"]["kind"] in ("window", "monitor"):
+                stride = max(stride, fps // 8)
+            if encoded >= 0 and pts - encoded < stride:
+                continue
+            encoded = pts
             # checked on every frame: a window that is resized, or a capture that changes its
             # format, must not hand the encoder a picture of another size (that ends the stream)
             if frame.format.name != "d3d11" and (frame.format.name != vs.pix_fmt
                                                  or (frame.width, frame.height) != self.size):
                 frame = reformat.reformat(frame, width=self.size[0], height=self.size[1],
                                           format=vs.pix_fmt, interpolation="BICUBIC", threads=2)
-            frame.pts, last = pts, pts
+            frame.pts = pts
             frame.time_base = Fraction(1, fps)
-            frame.pict_type = 0                       # let the encoder decide
-            self._mux(vs.encode(frame))
+            force = pts - key >= fps
+            frame.pict_type = 1 if force else 0
+            if force:
+                key = pts
+            packets = ctx.encode(frame)
+            for packet in packets:
+                packet.stream = vs
+            if packets and not force:
+                quiet = quiet + stride if sum(p.size for p in packets) < 1400 else 0
+            self._mux(packets)
 
     def _audio_loop(self):
         import av
         import numpy as np
-        audio = self.cfg["audio"]
+        from .appaudio import BLOCK, Input, mix, selection
         sent = 0
 
         def encode(samples_s16):
@@ -196,26 +234,28 @@ class Worker:
             sent += samples_s16.size // 2
             self._mux(self.audio.encode(frame))
 
-        if audio in ("system", "app"):
-            from .loopback import LoopbackCapture
-            if audio == "app":                  # the shared window's program, and nothing else
-                cap = LoopbackCapture(self.cfg["source"]["pid"], include=True)
-            else:                               # MarinCall's whole process tree is left out
-                cap = LoopbackCapture(self.cfg["parent_pid"])
-            try:
-                cap.open()
-            except OSError as e:
-                _say(f"WARN звук компьютера недоступен ({e})")
-                return self._silence(encode)
-            cap.restart_clock()
+        if self.cfg["audio"] != "test":
+            current, readers = None, []
+            silence = np.zeros(BLOCK, np.int16)
             try:
                 while not self.stopping.is_set():
-                    data = cap.read()
-                    if data:
-                        encode(np.frombuffer(data, np.int16))
+                    if current != self.inputs:
+                        current = self.inputs
+                        for reader in readers:
+                            reader.stop.set()
+                        mode, apps = current
+                        sources = selection(apps) if mode in ("app", "apps") else ([mode] if mode else [])
+                        readers = [Input(item, self.cfg["parent_pid"], lambda msg: _say("WARN " + msg))
+                                   for item in sources]
+                    wait = self.t0 + (sent + BLOCK // 2) / SR - time.perf_counter()
+                    if wait > 0:
+                        self.stopping.wait(min(0.02, wait))
+                        continue
+                    encode(mix(r.take() for r in readers) if readers else silence)
             finally:
-                cap.close()
-        elif audio == "test":
+                for reader in readers:
+                    reader.stop.set()
+        else:
             t = np.arange(SR // 50) / SR
             tone = (np.sin(2 * np.pi * 330 * t) * 3000).astype(np.int16)
             pcm = np.repeat(tone, 2)
@@ -225,63 +265,44 @@ class Worker:
                     encode(pcm)
                 else:
                     time.sleep(0.005)
-        else:                                              # a DirectShow device
-            resampler = av.AudioResampler(format="s16", layout="stereo", rate=SR)
-            try:
-                dev = av.open(f"audio={audio}", format="dshow", options={"audio_buffer_size": "50"})
-            except av.error.FFmpegError as e:
-                _say(f"WARN устройство «{audio}» недоступно ({e})")
-                return self._silence(encode)
-            for frame in dev.decode(audio=0):
-                if self.stopping.is_set():
-                    break
-                for out in resampler.resample(frame):
-                    encode(out.to_ndarray().reshape(-1))
-
-    def _silence(self, encode):
-        """No sound source after all: keep the audio track going so the muxer never stalls."""
-        import numpy as np
-        chunk = np.zeros(SR // 50 * 2, np.int16)
-        sent = 0
-        while not self.stopping.is_set():
-            due = int((time.perf_counter() - self.t0) * SR)
-            while sent + len(chunk) // 2 <= due:
-                encode(chunk)
-                sent += len(chunk) // 2
-            time.sleep(0.01)
-
-    @staticmethod
-    def _nvenc_free():
-        """Can we get an NVENC session right now? (consumer GPUs allow only a few at once)"""
-        import av
-        try:
-            ctx = av.CodecContext.create("h264_nvenc", "w")
-            ctx.width, ctx.height, ctx.pix_fmt = 256, 256, "yuv420p"
-            ctx.time_base = Fraction(1, 30)
-            ctx.open()
-            return True
-        except Exception:
-            return False
 
     # ── run ─────────────────────────────────────────────────────────
     def run(self):
         import av
-        if self.cfg["encoder"] == "nvenc" and not self._nvenc_free():
-            self.cfg["encoder"] = "x264"           # the video card is busy: the processor encodes
-            _say("INFO NVENC занят — кодирует процессор")
+        from .encoding import choose
+        self.name = choose(self.cfg)
         sock = socket.create_connection(("127.0.0.1", self.cfg["port"]), timeout=10)
         sock.settimeout(None)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if self.cfg.get("control"):
+            threading.Thread(target=self._commands, args=(sock,), daemon=True).start()
         vin = self._open_video()
         first = next(vin.decode(video=0))
-        self.out = av.open(_Sink(sock), mode="w", format="mpegts",
-                           options={"max_delay": "0", "flush_packets": "1"})
-        self._add_video(first)
-        if self.cfg["audio"]:
+
+        def output():
+            self.out = av.open(_Sink(sock), mode="w", format="mpegts",
+                               options={"max_delay": "0", "flush_packets": "1"})
+            self._add_video(first)
+
+        try:
+            output()
+        except (ValueError, RuntimeError, av.error.FFmpegError, OSError):
+            if self.name == "libx264":
+                raise
+            _say(f"WARN {self.name} недоступен для этого формата, выбран H.264 на процессоре")
+            self.name = "libx264"
+            if first.format.name == "d3d11":
+                vin.close()
+                vin = self._open_video()
+                first = next(vin.decode(video=0))
+            output()
+        if self.cfg["audio"] or self.cfg.get("switchable"):
             self._add_audio()
+        self.out.start_encoding()
         _say(f"OK {self.size[0]}x{self.size[1]} {self.video.codec_context.name}")
         self.t0 = time.perf_counter()
         errors = []
+        thread = None
         if self.audio is not None:
             def audio_thread():
                 try:
@@ -289,11 +310,19 @@ class Worker:
                 except Exception as e:
                     errors.append(e)
                     self.stopping.set()
-            threading.Thread(target=audio_thread, daemon=True, name="audio").start()
+            thread = threading.Thread(target=audio_thread, daemon=True, name="audio")
+            thread.start()
         try:
             self._video_loop(vin, first)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
         finally:
             self.stopping.set()
+            if thread:
+                thread.join(timeout=0.5)
+            if hasattr(vin, "close"):
+                vin.close()
+            sock.close()
         if errors:
             raise errors[0]
 
@@ -313,8 +342,6 @@ def main(arg):
         if type(e).__name__ == "WindowClosed":
             _say(str(e))
             return 1
-        raise
-    except Exception as e:
         _say(f"{type(e).__name__}: {e}")
         return 1
     return 0

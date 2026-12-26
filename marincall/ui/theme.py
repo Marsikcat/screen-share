@@ -11,11 +11,11 @@ from PySide6.QtWidgets import QApplication
 THEMES = {
     "dark": {
         "label": "Тёмная",
-        "rail": "#1e1f22", "side": "#2b2d31", "main": "#313338", "float": "#111214",
-        "hover": "#35373c", "active": "#404249", "input": "#383a40", "card": "#2b2d31",
-        "border": "#1f2023", "divider": "#3f4147",
-        "text": "#dbdee1", "muted": "#949ba4", "header": "#f2f3f5", "icon": "#b5bac1",
-        "msg_hover": "#2e3035", "mention_bg": "#444037", "code": "#2b2d31",
+        "rail": "#0d1321", "side": "#151d2d", "main": "#1b2537", "float": "#0e1726",
+        "hover": "#213148", "active": "#304461", "input": "#25344b", "card": "#141e30",
+        "border": "#101a2b", "divider": "#32435b",
+        "text": "#dce6f6", "muted": "#a0b2ce", "header": "#f4f8ff", "icon": "#b6c8e3",
+        "msg_hover": "#1f2c42", "mention_bg": "#3e3940", "code": "#121c2d",
     },
     "ash": {
         "label": "Пепельная",
@@ -35,15 +35,15 @@ THEMES = {
     },
     "light": {
         "label": "Светлая",
-        "rail": "#e3e5e8", "side": "#f2f3f5", "main": "#ffffff", "float": "#ffffff",
-        "hover": "#e8e9ec", "active": "#d7d9dc", "input": "#ebedef", "card": "#f2f3f5",
-        "border": "#e1e2e4", "divider": "#e1e2e4",
-        "text": "#313338", "muted": "#5c5e66", "header": "#060607", "icon": "#4e5058",
-        "msg_hover": "#f7f7f8", "mention_bg": "#fdf2dc", "code": "#f2f3f5",
+        "rail": "#dee7f5", "side": "#eff4fc", "main": "#ffffff", "float": "#ffffff",
+        "hover": "#e4ecfa", "active": "#d5e2f6", "input": "#edf2fa", "card": "#f1f5fb",
+        "border": "#d9e3f3", "divider": "#d9e3f3",
+        "text": "#25344b", "muted": "#536580", "header": "#101f39", "icon": "#475d80",
+        "msg_hover": "#f5f8fe", "mention_bg": "#fff2d6", "code": "#edf2fa",
     },
 }
 
-ACCENTS = ["#5865f2", "#3ba55c", "#eb459e", "#ed4245", "#faa61a",
+ACCENTS = ["#3562d6", "#5865f2", "#3ba55c", "#eb459e", "#ed4245", "#faa61a",
            "#00a8fc", "#9b59b6", "#1abc9c"]
 
 GREEN, RED, YELLOW = "#23a55a", "#f23f43", "#f0b232"
@@ -89,7 +89,7 @@ class Theme:
         accent = settings["accent"]
         c.update(accent=accent, accent_hover=shade(accent, 0.85),
                  accent_soft=mix(c["main"], accent, 0.18),
-                 green=GREEN, red=RED, yellow=YELLOW, white="#ffffff",
+                 green="#087951" if self.name == "light" else "#35c894", red="#d33e59" if self.name == "light" else "#f1536a", yellow=YELLOW, white="#ffffff",
                  link="#006ce7" if self.name == "light" else "#00a8fc")
         self.c = c
         self.scale = max(0.8, min(1.4, settings["font_scale"] / 100))
@@ -142,6 +142,7 @@ def stylesheet(arrow=""):
     return f"""
     * {{ outline: none; }}
     QWidget {{ color: {c['text']}; background: transparent; }}
+    QDialog {{ background: {c['main']}; }}
     QMainWindow, #Root {{ background: {c['main']}; }}
     QToolTip {{ background: {c['float']}; color: {c['header']}; border: none;
                 padding: 6px 9px; border-radius: 5px; }}
@@ -160,21 +161,26 @@ def stylesheet(arrow=""):
     QScrollArea {{ border: none; background: transparent; }}
     QScrollArea > QWidget > QWidget {{ background: transparent; }}
     QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
-    QScrollBar::handle:vertical {{ background: {c['rail'] if not T.light else '#c4c9ce'};
-                                   border-radius: 3px; min-height: 30px; margin: 0 2px; }}
-    QScrollBar::handle:vertical:hover {{ background: {c['float'] if not T.light else '#a9aeb4'}; }}
+    QScrollBar::handle:vertical {{ background: {mix(c['muted'], c['side'], 0.53)};
+                                   border-radius: 3px; min-height: 34px; }}
+    QScrollBar::handle:vertical:hover {{ background: {c['muted']}; }}
+    QScrollBar::handle:vertical:pressed {{ background: {c['accent']}; }}
     QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page
         {{ height: 0; background: none; }}
-    QScrollBar:horizontal {{ height: 0; }}
+    QScrollBar:horizontal {{ height: 10px; margin: 2px; }}
+    QScrollBar::handle:horizontal {{ background: {c['active']}; min-width: 24px; border-radius: 3px; }}
+    QProgressBar {{ border: none; border-radius: 5px; background: {c['active']};
+                    color: {c['header']}; text-align: center; min-height: 10px; }}
+    QProgressBar::chunk {{ background: {c['accent']}; border-radius: 5px; }}
 
     QLineEdit, QPlainTextEdit, QTextEdit {{
-        background: {c['input']}; color: {c['text']}; border: none; border-radius: 6px;
+        background: {c['input']}; color: {c['text']}; border: 1px solid transparent; border-radius: 9px;
         padding: 8px 10px; selection-background-color: {c['accent']}; selection-color: white; }}
-    QLineEdit:focus {{ background: {shade(c['input'], 1.04) if not T.light else c['input']}; }}
+    QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{ border-color: {c['accent']}; }}
     #Composer QPlainTextEdit {{ background: transparent; padding: 10px 2px; }}
-    #ComposerBox {{ background: {c['input']}; border-radius: 8px; }}
+    #ComposerBox {{ background: {c['input']}; border-radius: 14px; border: 1px solid {c['divider']}; }}
 
-    QComboBox {{ background: {c['input']}; border: none; border-radius: 6px; padding: 8px 12px;
+    QComboBox {{ background: {c['input']}; border: 1px solid transparent; border-radius: 9px; padding: 8px 12px;
                  padding-right: 34px; color: {c['text']}; min-height: 20px; }}
     QComboBox:hover {{ background: {c['active']}; }}
     QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: center right;
@@ -184,9 +190,11 @@ def stylesheet(arrow=""):
         padding: 4px; selection-background-color: {c['accent']}; selection-color: white;
         outline: none; }}
 
-    QPushButton {{ background: {c['accent']}; color: white; border: none; border-radius: 4px;
+    QPushButton {{ background: {c['accent']}; color: white; border: 1px solid transparent; border-radius: 9px;
                    padding: 8px 16px; font-weight: 600; }}
     QPushButton:hover {{ background: {c['accent_hover']}; }}
+    QPushButton:focus {{ border-color: {c['header']}; }}
+    QPushButton:pressed {{ background: {shade(c['accent'], 0.72)}; }}
     QPushButton:disabled {{ background: {c['active']}; color: {c['muted']}; }}
     QPushButton[kind="secondary"] {{ background: {c['active']}; color: {c['header']}; }}
     QPushButton[kind="secondary"]:hover {{ background: {shade(c['active'], 1.15) if not T.light else '#c9ccd1'}; }}
@@ -201,7 +209,7 @@ def stylesheet(arrow=""):
                                padding: 6px 4px; }}
     QPushButton[kind="url"]:hover {{ text-decoration: underline; }}
 
-    QMenu {{ background: {c['float']}; border: none; border-radius: 6px; padding: 6px; }}
+    QMenu {{ background: {c['float']}; border: 1px solid {c['divider']}; border-radius: 10px; padding: 6px; }}
     QMenu::item {{ padding: 7px 26px 7px 10px; border-radius: 3px; color: {c['text']}; }}
     QMenu::item:selected {{ background: {c['accent']}; color: white; }}
     QMenu::item[danger="true"] {{ color: {c['red']}; }}
@@ -213,6 +221,10 @@ def stylesheet(arrow=""):
     QSlider::handle:horizontal {{ background: white; width: 10px; height: 24px; margin: -8px 0;
                                   border-radius: 4px; border: 1px solid {c['divider']}; }}
 
+    QListWidget::indicator, QCheckBox::indicator {{ width: 15px; height: 15px;
+        border: 1px solid {c['muted']}; border-radius: 5px; background: {c['input']}; }}
+    QListWidget::indicator:checked, QCheckBox::indicator:checked {{
+        background: {c['accent']}; border: 2px solid {c['header']}; }}
     QCheckBox {{ spacing: 8px; }}
     QRadioButton {{ spacing: 10px; padding: 4px 0; }}
     QRadioButton::indicator {{ width: 18px; height: 18px; border-radius: 10px;

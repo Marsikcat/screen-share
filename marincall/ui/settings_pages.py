@@ -93,7 +93,7 @@ class BindButton(QWidget):
 
     def _record(self):
         self.view.win.hotkeys.paused = True
-        self.btn.setText("Нажмите сочетание…  (Esc — отмена)")
+        self.btn.setText("Нажмите сочетание…  (Esc – отмена)")
         self.btn.setStyleSheet(f"background: {T.c['accent_soft']}; color: {T.c['header']};"
                                f"border: 1px solid {T.c['accent']};")
         self.recorder.start()
@@ -123,10 +123,10 @@ def page_hotkeys(view, v):
     v.addWidget(label("Горячие клавиши", "h2"))
     v.addSpacing(6)
     v.addWidget(label("Сочетания ниже работают, даже когда окно свёрнуто или вы в игре. Клавиши не "
-                      "перехватываются — игра их тоже получит. Можно назначить кнопки мыши 4/5 и "
+                      "перехватываются – игра их тоже получит. Можно назначить кнопки мыши 4/5 и "
                       "одиночный модификатор (например, левый Ctrl для рации).", "muted", wrap=True))
     v.addWidget(switch_row("Работать вне окна приложения", "Выключите, если сочетания мешают в других "
-                           "программах, — тогда они будут действовать только в окне MarinCall.",
+                           "программах, – тогда они будут действовать только в окне MarinCall.",
                            s["hotkeys_global"], lambda on: (s.__setitem__("hotkeys_global", on), s.save())))
     v.addWidget(section("Голосовая связь и демонстрация"))
     for action, (title, hint) in hotkeys.ACTIONS.items():
@@ -196,8 +196,11 @@ def page_voice(view, v):
     grid.setColumnStretch(1, 1)
     v.addLayout(grid)
 
-    v.addWidget(section("Камера", "Для видео в голосовом канале — кнопка с камерой внизу канала."))
+    v.addWidget(section("Камера", "Для видео в голосовом канале – кнопка с камерой внизу канала."))
     cam = QComboBox()
+    v.addWidget(switch_row("Компактная панель разговора", "Уменьшить кнопки управления в голосовом канале.",
+                           s["compact_voice"], lambda on: (view._set("compact_voice", on),
+                                                           view.win.voiceview._compact())))
     cams = stream.list_cameras()
     if not cams:
         cam.addItem("Камера не найдена", "")
@@ -208,8 +211,8 @@ def page_voice(view, v):
     v.addWidget(cam)
 
     # mic test
-    v.addWidget(section("Проверка микрофона", "Скажите что-нибудь — вы услышите себя. "
-                        "Полоса показывает уровень, метка на ней — порог срабатывания."))
+    v.addWidget(section("Проверка микрофона", "Скажите что-нибудь – вы услышите себя. "
+                        "Полоса показывает уровень, метка на ней – порог срабатывания."))
     meter = LevelMeter()
     meter.editable = not s["vad_auto"] and s["input_mode"] == "vad"
     test = button("Проверить", None)
@@ -244,8 +247,8 @@ def page_voice(view, v):
     # input mode
     v.addWidget(section("Режим ввода"))
     group = QButtonGroup(v.parentWidget())
-    vad = QRadioButton("Голосовая активность — микрофон включается, когда вы говорите")
-    ptt = QRadioButton("Режим рации — говорите, пока держите клавишу (работает в любом окне и игре)")
+    vad = QRadioButton("Голосовая активность – микрофон включается, когда вы говорите")
+    ptt = QRadioButton("Режим рации – говорите, пока держите клавишу (работает в любом окне и игре)")
     vad.setChecked(s["input_mode"] == "vad")
     ptt.setChecked(s["input_mode"] == "ptt")
     group.addButton(vad)
@@ -292,8 +295,8 @@ def page_voice(view, v):
             core.voice.rebuild_processing()
         return apply
     if not core.voice.processing_available():
-        v.addWidget(label("Модуль pywebrtc-audio не установлен — запустите setup.bat.", "hint", wrap=True))
-    v.addWidget(switch_row("Эхоподавление", "Убирает из микрофона звук ваших колонок — можно говорить "
+        v.addWidget(label("Модуль pywebrtc-audio не установлен – запустите setup.bat.", "hint", wrap=True))
+    v.addWidget(switch_row("Эхоподавление", "Убирает из микрофона звук ваших колонок – можно говорить "
                            "без наушников.", s["aec"], proc("aec")))
     v.addWidget(switch_row("Шумоподавление", "Гасит шум вентилятора, клавиатуры и улицы.", s["ns"], proc("ns")))
     level_row = QFrame()
@@ -306,7 +309,7 @@ def page_voice(view, v):
     lr_title = QLabel("Сила шумоподавления")
     lr_title.setStyleSheet(f"color: {T.c['header']}; font-weight: 600;")
     lr_col.addWidget(lr_title)
-    lr_col.addWidget(label("Сильнее — чище фон, но голос может звучать глуше.", "hint", wrap=True))
+    lr_col.addWidget(label("Сильнее – чище фон, но голос может звучать глуше.", "hint", wrap=True))
     lr.addLayout(lr_col, 1)
     level = QComboBox()
     level.setMinimumWidth(190)
@@ -324,7 +327,7 @@ def page_voice(view, v):
     v.addWidget(switch_row("Автоматическая громкость", "Выравнивает громкость: тихий голос подтягивает, "
                            "крик приглушает.", s["agc"], proc("agc")))
 
-    v.addWidget(section("Звуковая панель", "Короткие звуки для всех в голосовом канале — кнопка с нотой "
+    v.addWidget(section("Звуковая панель", "Короткие звуки для всех в голосовом канале – кнопка с нотой "
                         "внизу канала. Свои звуки добавляются там же, кнопкой «+»."))
     v.addWidget(switch_row("Звуки других участников", "Слышать звуки, которые включают другие. Когда "
                            "звук выключен (наушники), звуков тоже не слышно.", s.get("soundboard", True),
@@ -341,47 +344,63 @@ def page_stream(view, v):
     v.addWidget(label("Демонстрация экрана", "h2"))
     v.addSpacing(6)
     v.addWidget(label("Запускается кнопкой «Демонстрация экрана» в голосовом канале. Зрители смотрят "
-                      "её прямо в канале; двойной щелчок или клавиша F — на весь экран.", "muted", wrap=True))
+                      "её прямо в канале; двойной щелчок или клавиша F – на весь экран.", "muted", wrap=True))
     grid = QGridLayout()
     grid.setContentsMargins(0, 18, 0, 0)
     grid.setHorizontalSpacing(16)
     grid.setVerticalSpacing(6)
     quality = QComboBox()
     for key, q in stream.QUALITY.items():
-        quality.addItem(f"{q['label']}  ·  до {q['kbps'] / 1000:g} Мбит/с", key)
+        quality.addItem(f"{q['label']} · до {q['kbps'] / 1000:g} Мбит/с", key)
     quality.setCurrentIndex(max(0, quality.findData(s["stream_quality"])))
     quality.currentIndexChanged.connect(lambda: (s.__setitem__("stream_quality", quality.currentData()),
                                                  s.save()))
     enc = QComboBox()
-    nv = stream.has_nvenc()
-    enc.addItem(f"Автоматически ({'NVENC найден' if nv else 'NVENC нет — процессор'})", "auto")
-    enc.addItem("NVIDIA NVENC (видеокарта)", "nvenc")
-    enc.addItem("Процессор (x264)", "cpu")
+    enc.addItem("Автоматически", "auto")
+    enc.addItem("NVIDIA NVENC", "nvenc")
+    enc.addItem("Intel Quick Sync", "qsv")
+    enc.addItem("AMD AMF", "amf")
+    enc.addItem("Процессор", "cpu")
     enc.setCurrentIndex(max(0, enc.findData(s["stream_encoder"])))
     enc.currentIndexChanged.connect(lambda: (s.__setitem__("stream_encoder", enc.currentData()), s.save()))
     audio = QComboBox()
     for text, value in stream.audio_choices():
         audio.addItem(text, value)
-    audio.setCurrentIndex(max(0, audio.findData(s["stream_audio"])))
+    index = audio.findData(s["stream_audio"])
+    audio.setCurrentIndex(index if index >= 0 else audio.findData(""))
     audio.currentIndexChanged.connect(lambda: (s.__setitem__("stream_audio", audio.currentData()), s.save()))
-    grid.addWidget(label("КАЧЕСТВО ПО УМОЛЧАНИЮ", "caption"), 0, 0)
-    grid.addWidget(label("КОДИРОВЩИК", "caption"), 0, 1)
-    grid.addWidget(quality, 1, 0)
-    grid.addWidget(enc, 1, 1)
-    grid.addWidget(label("ЗВУК ТРАНСЛЯЦИИ", "caption"), 2, 0)
-    grid.addWidget(audio, 3, 0, 1, 2)
-    grid.setColumnStretch(0, 1)
-    grid.setColumnStretch(1, 1)
+    codec = QComboBox()
+    for name, value in (("H.264", "h264"), ("H.265 / HEVC", "hevc"), ("AV1", "av1")):
+        codec.addItem(name, value)
+    codec.setCurrentIndex(max(0, codec.findData(s["stream_codec"])))
+    codec.currentIndexChanged.connect(lambda: view._set("stream_codec", codec.currentData()))
+    columns = 1 if view.win.width() < T.px(1080) else 2
+    for i, (title, control) in enumerate((("Качество по умолчанию", quality), ("Кодировщик", enc),
+                                           ("Звук трансляции", audio), ("Видеокодек", codec))):
+        row, col = divmod(i, columns)
+        control.setMinimumContentsLength(12)
+        control.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        grid.addWidget(label(title.upper(), "caption"), row * 2, col)
+        grid.addWidget(control, row * 2 + 1, col)
+        grid.setColumnStretch(col, 1)
     v.addLayout(grid)
     v.addSpacing(8)
-    v.addWidget(label("«Звук компьютера» — всё, что играет на этом ПК, кроме самого MarinCall: зрители слышат игру или видео, но не голоса из канала и не себя. Нужна Windows 10 2004 или новее.", "hint", wrap=True))
+    v.addWidget(label("В режиме «Автоматически» сначала проверяется видеокарта, затем процессор. "
+                      "Для AV1 зрителям нужна новая версия MarinCall. Системный звук исключает "
+                      "голоса из чата. Приложения выбираются перед показом.", "hint", wrap=True))
+    v.addWidget(switch_row("Подстраивать качество под сеть",
+                           "Снижать частоту кадров и битрейт для всех зрителей при перегрузке.",
+                           s["stream_adaptive"], lambda on: view._set("stream_adaptive", on)))
+    v.addWidget(switch_row("Экономить ресурсы при неподвижной картинке",
+                           "Реже кодировать кадры, пока изображение почти не меняется.",
+                           s["stream_idle"], lambda on: view._set("stream_idle", on)))
     def pause_changed(on):
         s["pause_preview_inactive"] = on
         s.save()
         view.win.update_previews()
     v.addWidget(switch_row("Пауза предпросмотра, когда окно не активно",
                            "Картинка вашей трансляции и вашей камеры не обновляется, пока вы в игре или "
-                           "другом окне, — меньше нагрузка на процессор. Друзья видят всё как обычно, а "
+                           "другом окне, – меньше нагрузка на процессор. Друзья видят всё как обычно, а "
                            "трансляции и камеры друзей продолжают показываться (например, на втором мониторе).",
                            s.get("pause_preview_inactive", True), pause_changed))
     v.addSpacing(16)
@@ -396,16 +415,18 @@ def page_network(view, v):
     c = T.c
     v.addWidget(label("Сеть", "h2"))
     v.addSpacing(6)
-    v.addWidget(label("Серверов нет: друзья соединяются напрямую — в локальной сети, через Radmin VPN или "
+    v.addWidget(label("Серверов нет: друзья соединяются напрямую – в локальной сети, через Radmin VPN или "
                       "через интернет. Всё зашифровано и подписано. Если напрямую пробиться не удаётся, "
-                      "трафик идёт через ретранслятор n0 — он видит только зашифрованные данные.",
+                      "трафик идёт через ретранслятор n0 – он видит только зашифрованные данные.",
                       "muted", wrap=True))
 
+    from .diagnostics import Diagnostics
+    v.addWidget(button("Графики соединения", "secondary", lambda: Diagnostics(core, view).exec()))
     v.addWidget(section("Комната"))
     closed = s.room_closed()
-    v.addWidget(label(f"«{core.room_name()}» — " + ("закрытая: войти можно только по приглашению."
+    v.addWidget(label(f"«{core.room_name()}» – " + ("закрытая: войти можно только по приглашению."
                       if closed else "открытая: в неё попадает каждый в вашей сети, кто введёт то же "
-                      "название, а через интернет — по приглашению."), None, wrap=True))
+                      "название, а через интернет – по приглашению."), None, wrap=True))
     row = QHBoxLayout()
     row.setSpacing(8)
     row.addWidget(button("Пригласить друга", None, lambda: InviteDialog(win, core).exec()))
@@ -442,8 +463,8 @@ def page_network(view, v):
 
     v.addWidget(section("Режим сети", "После смены приложение перезапустится."))
     group = QButtonGroup(v.parentWidget())
-    modes = (("internet", "Интернет и локальная сеть — пробивать NAT, при необходимости через ретранслятор"),
-             ("lan", "Только локальная сеть / Radmin VPN — никаких внешних сервисов"))
+    modes = (("internet", "Интернет и локальная сеть – пробивать NAT, при необходимости через ретранслятор"),
+             ("lan", "Только локальная сеть / Radmin VPN – никаких внешних сервисов"))
     for key, text in modes:
         rb = QRadioButton(text)
         rb.setChecked(s["network_mode"] == key)
@@ -479,7 +500,7 @@ def page_network(view, v):
             if uid == current:
                 peers.setCurrentItem(item)
         if not rows:
-            peers.addItem("Пока никого — пригласите друга")
+            peers.addItem("Пока никого – пригласите друга")
     fill_peers()
     QTimer(peers, interval=1500, timeout=fill_peers).start()
     v.addWidget(peers)
@@ -537,16 +558,16 @@ def page_chat(view, v):
     s, core = view.s, view.core
     v.addWidget(label("Текст и файлы", "h2"))
     v.addWidget(section("Сообщения"))
-    v.addWidget(switch_row("Превью ссылок", "Под сообщением со ссылкой — карточка с заголовком, описанием "
+    v.addWidget(switch_row("Превью ссылок", "Под сообщением со ссылкой – карточка с заголовком, описанием "
                            "и картинкой страницы. Страницу открывает ваш компьютер, когда вы отправляете "
                            "ссылку; остальные видят готовую карточку.", s.get("link_previews", True),
                            lambda on: (s.__setitem__("link_previews", on), s.save())))
     v.addWidget(switch_row("Анимировать GIF", "GIF в чате двигаются, пока их видно и окно MarinCall "
-                           "активно. Выключите, чтобы они стояли на месте (в просмотре — всегда двигаются).",
+                           "активно. Выключите, чтобы они стояли на месте (в просмотре – всегда двигаются).",
                            s.get("animate_gifs", True),
                            lambda on: (s.__setitem__("animate_gifs", on), s.save())))
     v.addWidget(section("Файлы на этом компьютере", "Картинки и файлы из чатов хранятся у вас, чтобы "
-                        "открываться сразу. Чужие файлы можно удалить — когда вы откроете сообщение, "
+                        "открываться сразу. Чужие файлы можно удалить – когда вы откроете сообщение, "
                         "файл снова скачается у участников, которые в сети. Ваши собственные файлы, "
                         "аватарки и звуки не удаляются: у других их может не быть."))
     info = label("", "muted", wrap=True)
@@ -582,7 +603,7 @@ def page_chat(view, v):
 
     count, size = core.mail_stats()
     v.addWidget(section("Личные сообщения через комнату", "Если вы пишете тому, кто не в сети, сообщение "
-                        "запечатывается его ключом и передаётся тем, кто в сети, — они доставят его, когда "
+                        "запечатывается его ключом и передаётся тем, кто в сети, – они доставят его, когда "
                         "встретят получателя. Прочитать его по дороге нельзя: видно только, кому оно и какого "
                         "размера. Так же и вы помогаете доставлять чужие: сейчас у вас "
                         f"{count} {plural(count, 'сообщение', 'сообщения', 'сообщений')} "
@@ -601,14 +622,14 @@ def page_updates(view, v):
     c = T.c
     v.addWidget(label("Обновления", "h2"))
     v.addSpacing(6)
-    v.addWidget(label(f"Установлена версия {VERSION}. Новые версии выходят как релизы на GitHub — "
+    v.addWidget(label(f"Установлена версия {VERSION}. Новые версии выходят как релизы на GitHub – "
                       f"с описанием изменений и установщиком. Ставится только установщик с подписью ключа "
-                      f"MarinCall — подменить обновление нельзя.", "muted", wrap=True))
+                      f"MarinCall – подменить обновление нельзя.", "muted", wrap=True))
     v.addWidget(switch_row("Проверять обновления", "При запуске и каждые 6 часов тихо проверять, не вышел ли "
                            "новый релиз.", s["check_updates"],
                            lambda on: (s.__setitem__("check_updates", on), s.save())))
     v.addWidget(switch_row("Устанавливать автоматически", "Новая версия скачивается в фоне, проверяется подпись, "
-                           "и она ставится, когда вы закроете MarinCall (или сразу — кнопкой на полоске сверху).",
+                           "и она ставится, когда вы закроете MarinCall (или сразу – кнопкой на полоске сверху).",
                            s.get("auto_update", True),
                            lambda on: (s.__setitem__("auto_update", on), s.save())))
     row = QHBoxLayout()
@@ -665,7 +686,7 @@ def page_updates(view, v):
         last.clear()
         last.update(res)
         if res["available"]:
-            status.setText(f"Вышла версия {res['latest']} — у вас {res['current']}.")
+            status.setText(f"Вышла версия {res['latest']} – у вас {res['current']}.")
             apply_btn.setText(f"Обновить до {res['latest']}")
             apply_btn.show()
             badge.setText("НОВАЯ")
@@ -679,7 +700,7 @@ def page_updates(view, v):
                                 f"font-size: {T.px(7)}pt; font-weight: 800; padding: 1px 6px;")
         title.setText(res["title"])
         date.setText(".".join(reversed(res["date"].split("-"))) if res["date"] else "")
-        notes.setText(res["notes"] or "_Описание не загрузилось — откройте релиз на GitHub._")
+        notes.setText(res["notes"] or "_Описание не загрузилось – откройте релиз на GitHub._")
         card.show()
 
     def do_check():

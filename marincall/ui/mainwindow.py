@@ -51,7 +51,8 @@ class MainWindow(QMainWindow):
         self.settings_view = None
         self._tray_hint_shown = False
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(980, 620)
+        self.setMinimumSize(760, 500)
+        app.styleHints().colorSchemeChanged.connect(self._system_theme)
         self.setWindowIcon(app_icon())
         geo = self.s.get("window")
         if geo:
@@ -161,6 +162,7 @@ class MainWindow(QMainWindow):
         h.addWidget(self.members)
         h.addWidget(self.search)
         self.root = root
+        self._responsive()
         self.stack.addWidget(root)
         self.stack.setCurrentWidget(root)
         target = self.current or self.s["last_channel"]
@@ -173,6 +175,9 @@ class MainWindow(QMainWindow):
 
     def rebuild(self):
         """Re-create every view (after a theme change — styles are baked in at creation)."""
+        self.chat.save_draft()
+        if self.voiceview.full:
+            self.voiceview.full.close()
         old = self.root
         self.stack.removeWidget(old)
         old.deleteLater()
@@ -220,8 +225,18 @@ class MainWindow(QMainWindow):
         mini.setVisible(show)
         vv.update_target()
 
+    def _responsive(self):
+        if not hasattr(self, "search"):
+            return
+        narrow = self.width() < T.px(1040)
+        self.members.setVisible(not narrow and self.search.isHidden() and self.s.get("show_members", True))
+        self.chat.members_button.setChecked(not self.members.isHidden())
+        self.sidebar.setVisible(self.width() >= T.px(970) or
+                                (self.search.isHidden() and self.members.isHidden()))
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._responsive()
         if getattr(self, "mini", None) is not None and self.mini.isVisible():
             self.mini.place()
 
@@ -242,11 +257,12 @@ class MainWindow(QMainWindow):
         self.members.hide()
         self.search.set_context(self.current)
         self.search.show()
+        self._responsive()
         self.search.focus()
 
     def close_search(self):
         self.search.hide()
-        self.members.setVisible(self.s.get("show_members", True))
+        self._responsive()
 
     def reveal_message(self, cid, mid):
         if cid != self.current:
@@ -255,9 +271,13 @@ class MainWindow(QMainWindow):
 
     def _toggle_members(self):
         vis = not self.members.isVisible()
+        self.search.hide()
+        self.sidebar.setVisible(not vis or self.width() >= T.px(1040))
         self.members.setVisible(vis)
-        self.s["show_members"] = vis
-        self.s.save()
+        self.chat.members_button.setChecked(vis)
+        if self.width() >= T.px(1040):
+            self.s["show_members"] = vis
+            self.s.save()
 
     # ── hotkeys ─────────────────────────────────────────────────────
     @staticmethod
@@ -352,8 +372,12 @@ class MainWindow(QMainWindow):
             self.sidebar.update_user()
             self.update_mini()
 
+    def _system_theme(self, scheme):
+        if self.s.get("theme") == "system":
+            QTimer.singleShot(100, self.apply_appearance)
+
     def apply_appearance(self):
-        page = self.settings_view.page_key if self.settings_view else "appearance"
+        page = self.settings_view.page_key if self.settings_view else None
         theme.apply(self.app, self.s)
         icons.clear_cache()
         theme.style_window(self)
@@ -362,7 +386,8 @@ class MainWindow(QMainWindow):
             self.tray.setIcon(app_icon())
         self.close_settings()
         self.rebuild()
-        self.open_settings(page)
+        if page:
+            self.open_settings(page)
 
     # ── channel dialogs ─────────────────────────────────────────────
     def create_channel_dialog(self, kind):
@@ -436,7 +461,7 @@ class MainWindow(QMainWindow):
             return
         cids = [c["id"] for c in self.core.store.channel_list("text")] + [c for _, c in self.core.dm_list()]
         total = sum(self.core.unread(c)[0] for c in cids if c != self.current or not self.isActiveWindow())
-        tray.setToolTip(f"{APP_NAME} — непрочитанных: {total}" if total else APP_NAME)
+        tray.setToolTip(f"{APP_NAME} – непрочитанных: {total}" if total else APP_NAME)
         tray.setIcon(app_icon(badge=total > 0))
 
     def _make_tray(self):
@@ -567,7 +592,7 @@ class MainWindow(QMainWindow):
             if isinstance(version, Exception):
                 self._announce_update(self._update_info["latest"])     # couldn't fetch: just tell
                 return
-            self.banner_text.setText(f"MarinCall {version} скачан — установится, когда вы закроете приложение")
+            self.banner_text.setText(f"MarinCall {version} скачан – установится, когда вы закроете приложение")
             self.banner_go.setText("Установить сейчас")
             self.banner.show()
 

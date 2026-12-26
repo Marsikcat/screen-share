@@ -18,8 +18,8 @@ class SoundButton(QToolButton):
         super().__init__()
         c = T.c
         self.setText(f"{emoji}  {name}")
-        self.setToolTip(f"{name} — услышат все в канале\nПравая кнопка — послушать самому"
-                        + ("\nСредняя кнопка — убрать из комнаты" if custom else ""))
+        self.setToolTip(f"{name} – услышат все в канале\nПравая кнопка – послушать самому"
+                        + ("\nСредняя кнопка – убрать из комнаты" if custom else ""))
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(40)
         self.setMinimumWidth(180)
@@ -48,7 +48,7 @@ class Soundboard(QFrame):
         title.setStyleSheet(f"color: {c['header']}; font-weight: 700; font-size: {T.px(11)}pt;")
         head.addWidget(title)
         head.addStretch(1)
-        add = IconButton("plus", "Добавить свой звук (до 5 секунд) — он появится у всех в комнате", 18, 28)
+        add = IconButton("plus", "Добавить свой звук (до 5 секунд) – он появится у всех в комнате", 18, 28)
         add.clicked.connect(self._add)
         head.addWidget(add)
         v.addLayout(head)
@@ -65,7 +65,7 @@ class Soundboard(QFrame):
         slider = QSlider(Qt.Horizontal)
         slider.setRange(0, 100)
         slider.setValue(int(core.s.get("soundboard_volume", 60)))
-        slider.setToolTip("Громкость звуков — у вас")
+        slider.setToolTip("Громкость звуков – у вас")
         slider.valueChanged.connect(self._volume)
         vol.addWidget(slider, 1)
         v.addLayout(vol)
@@ -139,7 +139,7 @@ class Soundboard(QFrame):
         if name is None:
             return
         if core.add_sound(path, name):
-            core.toast.emit(f"Звук «{name or 'Звук'}» добавлен — он есть у всех в комнате", "info")
+            core.toast.emit(f"Звук «{name or 'Звук'}» добавлен – он есть у всех в комнате", "info")
 
     def popup_above(self, widget):
         self.adjustSize()

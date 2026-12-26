@@ -281,7 +281,7 @@ class AudioCard(QFrame):
             self.btn.setToolTip("Открыть в проигрывателе")
         elif info == "error":
             self.time.setText("")
-            self.btn.setToolTip("Не получилось прочитать звук — открыть в проигрывателе")
+            self.btn.setToolTip("Не получилось прочитать звук – открыть в проигрывателе")
         self.wave.update()
 
 

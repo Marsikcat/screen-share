@@ -82,11 +82,12 @@ class Playback(QObject):
         self.gain = 1.0
 
     # ── control (UI thread) ─────────────────────────────────────────
-    def play(self, at=0.0):
+    def play(self, at=0.0, paused=False):
         self._gen += 1
-        self.paused = False
+        self._anchor = (time.monotonic(), at)
+        self.paused = paused
         self._pause_pos = at
-        threading.Thread(target=self._run, args=(self._gen, at), daemon=True, name="video-file").start()
+        threading.Thread(target=self._run, args=(self._gen, at, paused), daemon=True, name="video-file").start()
 
     def pause(self):
         if not self.paused:
@@ -152,7 +153,7 @@ class Playback(QObject):
                 self.loading.emit(False)
             if gen != self._gen:
                 return
-            if not paused:
+            if not self.paused:
                 self._start_clock(at)
             reformatter = VideoReformatter()
             with av.open(str(self.path)) as c:

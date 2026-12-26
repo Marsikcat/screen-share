@@ -169,7 +169,7 @@ class SearchPanel(QWidget):
         here = self.group.checkedId() == 1 and self.cid
         if not query:
             self.count.setText("")
-            col.addWidget(label("Введите слово или часть фразы — найдутся сообщения из всех каналов "
+            col.addWidget(label("Введите слово или часть фразы – найдутся сообщения из всех каналов "
                                 "и личных переписок, которые хранятся у вас.", "hint", wrap=True))
         else:
             results = self.core.search(query, self.cid if here else None, limit=100)

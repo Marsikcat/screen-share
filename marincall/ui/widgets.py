@@ -253,8 +253,10 @@ class IconButton(QToolButton):
         self.setIcon(icons.icon(self._name, color, self._size))
         bg = self.hover_bg or T.c["active"]
         self.setStyleSheet(
-            f"QToolButton {{ border: none; border-radius: 4px; background: "
-            f"{bg if self._hover else 'transparent'}; }}")
+            f"QToolButton {{ border: 1px solid transparent; border-radius: 8px; background: "
+            f"{bg if self._hover else 'transparent'}; }}"
+            f"QToolButton:focus {{ border-color: {T.c['accent']}; }}"
+            f"QToolButton:pressed {{ background: {T.c['accent_soft']}; }}")
 
     def enterEvent(self, e):
         self._hover = True
@@ -283,6 +285,7 @@ class Switch(QAbstractButton):
 
     def _animate(self, on):
         self._anim.stop()
+        self._anim.setStartValue(self._pos)
         self._anim.setEndValue(1.0 if on else 0.0)
         self._anim.start()
 
@@ -305,7 +308,10 @@ class Switch(QAbstractButton):
                     round(off.blue() + (on.blue() - off.blue()) * t))
         p.setPen(Qt.NoPen)
         p.setBrush(bg)
-        p.drawRoundedRect(QRectF(0, 0, 42, 24), 12, 12)
+        if self.hasFocus():
+            p.setPen(QColor(T.c["header"]))
+        p.drawRoundedRect(QRectF(0.5, 0.5, 41, 23), 12, 12)
+        p.setPen(Qt.NoPen)
         p.setBrush(QColor("white"))
         p.drawEllipse(QRectF(3 + t * 18, 3, 18, 18))
 

@@ -9,7 +9,7 @@ from .. import system
 from ..config import APP_NAME, PALETTE, REPO, VERSION
 from . import icons
 from .theme import ACCENTS, THEMES, T
-from .widgets import Avatar, IconButton, Switch, button, label, prepare_avatar
+from .widgets import Avatar, FlowLayout, IconButton, Switch, button, label, prepare_avatar
 
 NAV = [
     ("НАСТРОЙКИ ПОЛЬЗОВАТЕЛЯ", None),
@@ -48,6 +48,7 @@ def switch_row(title, hint, checked, on_toggle):
     col = QVBoxLayout()
     col.setSpacing(2)
     t = QLabel(title)
+    t.setWordWrap(True)
     t.setStyleSheet(f"color: {T.c['header']}; font-weight: 600;")
     col.addWidget(t)
     if hint:
@@ -166,15 +167,20 @@ class SettingsView(QWidget):
             self.nav_buttons[key] = b
             self.nav_lay.addWidget(b)
         self.nav_lay.addStretch(1)
-        sl.addWidget(nav)
-        h.addWidget(side, 3)
+        navigation = QScrollArea()
+        navigation.setWidgetResizable(True)
+        navigation.setFixedWidth(T.px(232))
+        navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        navigation.setWidget(nav)
+        sl.addWidget(navigation)
+        h.addWidget(side, 2)
 
         right = QWidget()
         rl = QHBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         rl.addWidget(self.scroll, 1)
         close_col = QVBoxLayout()
         close_col.setContentsMargins(0, 50, 30, 0)
@@ -206,7 +212,8 @@ class SettingsView(QWidget):
             b.setChecked(k == key)
         page = QWidget()
         v = QVBoxLayout(page)
-        v.setContentsMargins(40, 50, 40, 60)
+        gutter = 16 if self.win.width() < 980 else 36
+        v.setContentsMargins(gutter, 40, gutter, 48)
         v.setSpacing(0)
         page.setMaximumWidth(T.px(740))
         own = getattr(self, f"page_{key}", None)
@@ -265,7 +272,7 @@ class SettingsView(QWidget):
                 return
             self.p_avatar.set(image=self.core.avatar_path(self.core.me))
             drop.show()
-            self.win.toast("Аватар обновлён — друзья увидят его, как только будут в сети")
+            self.win.toast("Аватар обновлён – друзья увидят его, как только будут в сети")
 
         def drop_picture():
             self.core.set_avatar(None)
@@ -317,13 +324,11 @@ class SettingsView(QWidget):
     def page_appearance(self, v):
         v.addWidget(label("Внешний вид", "h2"))
         v.addWidget(section("Тема"))
-        row = QHBoxLayout()
-        row.setSpacing(10)
+        row = FlowLayout(spacing=10)
         for key in ("dark", "ash", "onyx", "light", "system"):
             card = ThemeCard(key, self.s["theme"] == key)
             card.clicked.connect(lambda _=False, k=key: self._set("theme", k, restyle=True))
             row.addWidget(card)
-        row.addStretch(1)
         v.addLayout(row)
         v.addWidget(section("Акцентный цвет", "Кнопки, выделение, ссылки на выбранный канал."))
         row = QHBoxLayout()
@@ -368,14 +373,14 @@ class SettingsView(QWidget):
             except OSError as e:
                 self.win.toast(f"Не удалось изменить автозапуск: {e}", "error")
         v.addWidget(switch_row("Запускать вместе с Windows", f"{APP_NAME} будет открываться при входе "
-                               "в систему — вы сразу в сети для друзей.", system.autostart_enabled(),
+                               "в систему – вы сразу в сети для друзей.", system.autostart_enabled(),
                                autostart))
-        v.addWidget(switch_row("Запускать свёрнутым в трей", "При автозапуске окно не открывается — "
+        v.addWidget(switch_row("Запускать свёрнутым в трей", "При автозапуске окно не открывается – "
                                "только значок возле часов.", self.s["start_minimized"],
                                lambda on: self._set("start_minimized", on)))
         v.addWidget(section("Системный трей"))
         v.addWidget(switch_row("Сворачивать в трей при закрытии", "Крестик в углу окна прячет его в трей, "
-                               "а голосовой канал и сообщения продолжают работать. Выйти — через "
+                               "а голосовой канал и сообщения продолжают работать. Выйти – через "
                                "меню значка в трее.", self.s["close_to_tray"],
                                lambda on: self._set("close_to_tray", on)))
 
@@ -383,7 +388,7 @@ class SettingsView(QWidget):
         v.addWidget(label(APP_NAME, "h1"))
         v.addWidget(label(f"Версия {VERSION}", "muted"))
         v.addSpacing(10)
-        v.addWidget(label("Текстовые и голосовые каналы, демонстрация экрана — напрямую между "
+        v.addWidget(label("Текстовые и голосовые каналы, демонстрация экрана – напрямую между "
                           "компьютерами в локальной сети или Radmin VPN, без серверов. История "
                           "переписки хранится у каждого участника и досинхронизируется автоматически.",
                           None, wrap=True))
