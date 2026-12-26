@@ -19,7 +19,7 @@ VERSION = (BUNDLE / "VERSION").read_text(encoding="utf-8").strip()
 REPO = "Marsikcat/screen-share"
 BRANCH = "master"
 # Updates are installed only when signed with this key (see signing.py, tools/sign.py).
-RELEASE_KEY = "28068bf159615a88d564818b37ee9bb419ff9733db3e6c5281235d74b1bcf195"
+RELEASE_KEY = "1c9198e79a590a1694af8e895f84ab68da7d92a30f4cd51eb139172f57d7cbe5"
 
 # A second instance on the same PC (for testing) gets its own ports and data.
 INSTANCE = int(os.environ.get("MOYDISCORD_INSTANCE", "0") or 0)
