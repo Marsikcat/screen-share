@@ -33,6 +33,7 @@ def check_layout(style):
     from marincall.core import Core
     from marincall.ui import theme
     from marincall.ui.mainwindow import MainWindow
+    from marincall.ui.dialogs import InviteDialog
     from marincall.ui.shareaudio import AudioPicker
 
     app = QApplication([])
@@ -69,6 +70,20 @@ def check_layout(style):
         app.processEvents()
         win.grab()
         assert win.settings_view.scroll.horizontalScrollBar().maximum() == 0
+        s["firebase"] = {"apiKey": "AIza" + "x" * 35, "databaseURL": "https://demo-marincall.firebaseio.com"}
+        s["network_mode"] = "internet"
+        s["firebase_enabled"] = True
+        win.open_settings("network")
+        app.processEvents()
+        win.grab()
+        assert win.settings_view.scroll.horizontalScrollBar().maximum() == 0
+        core.set_room_name("Тестовая комната")
+        with patch.object(core.cloud, "directory", object()):
+            from PySide6.QtWidgets import QLineEdit
+            from marincall.net import parse_cloud_code
+            invite = InviteDialog(win, core)
+            assert parse_cloud_code(invite.findChild(QLineEdit).text()) == s["room_secret"]
+            invite.close()
         win.open_settings("appearance")
         win.settings_view._set("theme", "light" if style == "dark" else "dark", restyle=True)
         app.processEvents()

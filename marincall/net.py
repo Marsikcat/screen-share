@@ -101,6 +101,24 @@ def b58decode(text):
     return b"\0" * (len(text) - len(text.lstrip("1"))) + body
 
 
+def cloud_code(secret):
+    """Firebase can locate the peers, so this code only carries the closed-room key."""
+    check = hashlib.sha256(b"MarinCall room" + secret).digest()[:3]
+    return "mc-" + b58encode(secret + check)
+
+
+def parse_cloud_code(code):
+    text = "".join(code.split())
+    if text.startswith("mc-") and len(text) <= 52:
+        try:
+            data = b58decode(text[3:])
+            if len(data) in (19, 35) and cloud_code(data[:-3]) == text:
+                return data[:-3].hex()
+        except ValueError:
+            pass
+    raise ValueError("проверьте короткий код MarinCall")
+
+
 def make_invite(peer_id, relay, room=None, secret=None):
     """An invite into an open room (by name) or a closed one (by secret)."""
     m = N0_RELAY.match(relay or "")

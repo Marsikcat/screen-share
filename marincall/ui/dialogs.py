@@ -180,16 +180,22 @@ class QuickSwitcher(Dialog):
 def pick_member(parent, core):
     """Who to write to: the room's members, online first. Returns a uid or None."""
     from PySide6.QtWidgets import QListWidget, QListWidgetItem
-    d = Dialog(parent, "Написать лично", "Переписку видите только вы двое: сообщения идут напрямую "
-                                         "и хранятся только на ваших компьютерах.", width=420)
+    d = Dialog(parent, "Написать лично", "Друзья отмечены звёздочкой. Добавить друга можно "
+                                         "правой кнопкой мыши в списке участников.", width=440)
+    search = QLineEdit()
+    search.setPlaceholderText("Имя или начало ID участника комнаты")
+    search.setClearButtonEnabled(True)
+    d.v.addWidget(search)
     lst = QListWidget()
     lst.setMinimumHeight(260)
     from . import icons
-    for m in sorted(core.members(), key=lambda m: (not m["online"], m["name"].lower())):
+    for m in sorted(core.members(), key=lambda m: (not m["friend"], not m["online"], m["name"].lower())):
         if m["uid"] == core.me:
             continue
+        status = "в сети" if m["online"] else "соединяемся" if m["found"] else "не в сети"
         item = QListWidgetItem(icons.icon("at", T.c["green"] if m["online"] else T.c["muted"], 18),
-                               m["name"] + ("" if m["online"] else "   ·   не в сети"))
+                               ("★ " if m["friend"] else "") + m["name"] + " · " + m["uid"][:6] + " · " + status)
+        item.setToolTip(m["uid"])
         item.setData(Qt.UserRole, m["uid"])
         lst.addItem(item)
     if not lst.count():
@@ -198,7 +204,19 @@ def pick_member(parent, core):
     d.v.addWidget(lst)
     ok = d.buttons("Написать")
     lst.itemActivated.connect(lambda _: d.accept())
-    ok.setEnabled(any(lst.item(i).data(Qt.UserRole) for i in range(lst.count())))
+    def filter_members(query):
+        first = None
+        query = query.strip().casefold()
+        for i in range(lst.count()):
+            item = lst.item(i)
+            uid = item.data(Qt.UserRole)
+            item.setHidden(bool(uid) and query not in item.text().casefold() and not uid.startswith(query))
+            if first is None and uid and not item.isHidden():
+                first = item
+        lst.setCurrentItem(first)
+        ok.setEnabled(first is not None)
+    search.textChanged.connect(filter_members)
+    filter_members("")
     if d.exec() == QDialog.Accepted and lst.currentItem():
         return lst.currentItem().data(Qt.UserRole)
     return None
@@ -251,12 +269,28 @@ class InviteDialog(Dialog):
         box.setFixedHeight(64)
         box.setStyleSheet("font-family: Consolas;")
         self.v.addWidget(box)
+        if core.cloud.directory:
+            from ..net import cloud_code
+            short = cloud_code(core.s.room_secret())
+            self.v.addWidget(label("КОРОТКИЙ КОД · FIREBASE", "caption"))
+            compact = QLineEdit(short)
+            compact.setReadOnly(True)
+            compact.setStyleSheet("font-family: Consolas;")
+            row = QHBoxLayout()
+            row.addWidget(compact, 1)
+            copy = button("Скопировать", "secondary")
+            copy.clicked.connect(lambda: (QApplication.clipboard().setText(short), copy.setText("Скопировано")))
+            row.addWidget(copy)
+            self.v.addLayout(row)
+            self.v.addWidget(label("Работает у друзей с тем же проектом Firebase. При сбое облака "
+                                   "отправьте полный код выше.", "hint", wrap=True))
         if core.s["network_mode"] != "internet":
             self.v.addWidget(label("Сейчас включён режим «только локальная сеть» – по коду смогут "
                                    "войти только из вашей сети.", "hint", wrap=True))
         self.v.addWidget(label("Код открывает доступ к комнате – не публикуйте его в открытых чатах.",
                                "hint", wrap=True))
-        ok = self.buttons("Скопировать и закрыть", cancel=False)
+        ok = self.buttons("Скопировать полный код" if core.cloud.directory else "Скопировать и закрыть",
+                          cancel=False)
         ok.clicked.connect(lambda: QApplication.clipboard().setText(code))
 
 
@@ -269,7 +303,7 @@ class JoinDialog(Dialog):
         self.core, self.win = core, parent
         self.v.addWidget(label("Вставьте код приглашения, который прислал друг.", "muted", wrap=True))
         self.box = QPlainTextEdit()
-        self.box.setPlaceholderText("marin-…")
+        self.box.setPlaceholderText("marin-… или mc-…")
         self.box.setFixedHeight(64)
         self.box.setStyleSheet("font-family: Consolas;")
         self.v.addWidget(self.box)
@@ -282,8 +316,22 @@ class JoinDialog(Dialog):
         ok.clicked.connect(self._join)
 
     def _join(self):
+        code = self.box.toPlainText().strip()
         try:
-            restart = self.core.join_invite(self.box.toPlainText())
+            if code.startswith("mc-") and not self.core.s["firebase_enabled"]:
+                from .. import firebase
+                from ..net import parse_cloud_code
+                parse_cloud_code(code)
+                if self.core.s["network_mode"] == "internet" and firebase.project(self.core.s):
+                    if not confirm(self, "Включить Firebase?", "Короткий код использует облачный поиск. "
+                                   "В закрытых комнатах Firebase будет хранить зашифрованные данные "
+                                   "подключения, профили и каналы. Доставка личных сообщений офлайн "
+                                   "настраивается в разделе «Сеть».", ok="Включить и войти", kind=None):
+                        return
+                    self.core.s.set("firebase_enabled", True)
+            restart = self.core.join_invite(code)
+            if not restart and code.startswith("mc-") and not self.core.cloud.directory:
+                self.core.cloud.start()
         except ValueError as e:
             self.error.setText(str(e).capitalize())
             self.error.show()

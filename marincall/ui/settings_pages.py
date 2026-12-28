@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QG
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QRadioButton,
                                QSlider, QVBoxLayout, QWidget)
 
-from .. import hotkeys, stream, system, updater, voice
+from .. import firebase, hotkeys, stream, system, updater, voice
 from ..config import DISCOVERY_PORT, PEER_PORT, VERSION
 from . import icons
 from .settings import section, switch_row
@@ -409,18 +409,88 @@ def page_stream(view, v):
 
 
 # ── network ─────────────────────────────────────────────────────────
+def cloud_controls(view, v):
+    s, cloud = view.s, view.core.cloud
+    if s["network_mode"] != "internet":
+        v.addWidget(section("Поиск друзей через Firebase",
+                            "В локальном режиме Firebase выключен. Для подключения выберите "
+                            "«Интернет и локальная сеть» ниже."))
+        return
+    v.addWidget(section("Поиск друзей через Firebase",
+                        "Данные подключения, профили и названия каналов шифруются ключом закрытой комнаты. "
+                        "Звонки и файлы идут через iroh."))
+    try:
+        cfg = firebase.project(s)
+    except ValueError:
+        cfg = {}
+    status = label(cloud.status, "muted", wrap=True)
+    cloud.changed.connect(status.setText)
+
+    def update(key, value):
+        s.set(key, value)
+        if key == "firebase_enabled":
+            mail.setVisible(value)
+        cloud.start()
+
+    if cfg:
+        v.addWidget(switch_row("Искать участников автоматически",
+                               "Во всех закрытых комнатах. Вместе с поиском можно включить "
+                               "доставку личных сообщений офлайн.",
+                               s["firebase_enabled"], lambda on: update("firebase_enabled", on)))
+        mail = switch_row("Доставлять личные сообщения через Firebase",
+                          "Если друг офлайн, оставляем для него зашифрованные сообщения. "
+                          "Вложения передаются при подключении участников.",
+                          s["firebase_mail"], lambda on: update("firebase_mail", on))
+        v.addWidget(mail)
+        mail.setVisible(s["firebase_enabled"])
+        v.addSpacing(8)
+        v.addWidget(status)
+    else:
+        v.addWidget(label("Чтобы включить поиск, подключите проект Firebase.", "muted", wrap=True))
+
+    def configure():
+        from .dialogs import Dialog
+        dialog = Dialog(view, "Проект Firebase", "У всех друзей должен быть один проект. "
+                        "Используйте публичные настройки веб-приложения.", width=480)
+        url = QLineEdit(cfg.get("databaseURL", ""))
+        url.setPlaceholderText("https://…firebasedatabase.app")
+        key = QLineEdit(cfg.get("apiKey", ""))
+        key.setPlaceholderText("AIza…")
+        for caption, field in (("REALTIME DATABASE · URL", url), ("WEB API KEY", key)):
+            dialog.v.addWidget(label(caption, "caption"))
+            dialog.v.addWidget(field)
+        error = label("", "hint", wrap=True)
+        dialog.v.addWidget(error)
+        ok = dialog.buttons("Сохранить")
+        ok.clicked.disconnect()
+
+        def apply():
+            try:
+                project = firebase.config({"databaseURL": url.text(), "apiKey": key.text()})
+            except ValueError as exc:
+                error.setText(str(exc))
+                return
+            s.set("firebase", project)
+            cloud.start()
+            dialog.accept()
+        ok.clicked.connect(apply)
+        if dialog.exec():
+            view.show_page("network")
+    v.addWidget(button("Настроить проект", "link", configure), 0, Qt.AlignLeft)
+
+
 def page_network(view, v):
     from .dialogs import InviteDialog, JoinDialog
     s, core, win = view.s, view.core, view.win
     c = T.c
     v.addWidget(label("Сеть", "h2"))
     v.addSpacing(6)
-    v.addWidget(label("Серверов нет: друзья соединяются напрямую – в локальной сети, через Radmin VPN или "
-                      "через интернет. Всё зашифровано и подписано. Если напрямую пробиться не удаётся, "
-                      "трафик идёт через ретранслятор n0 – он видит только зашифрованные данные.",
+    v.addWidget(label("iroh соединяет друзей через интернет, локальную сеть или Radmin VPN. "
+                      "Если прямой связи нет, зашифрованный трафик идёт через ретранслятор n0.",
                       "muted", wrap=True))
 
     from .diagnostics import Diagnostics
+    v.addSpacing(10)
     v.addWidget(button("Графики соединения", "secondary", lambda: Diagnostics(core, view).exec()))
     v.addWidget(section("Комната"))
     closed = s.room_closed()
@@ -440,10 +510,11 @@ def page_network(view, v):
         if name:
             core.create_closed_room(name)
             win.restart()
-    row.addWidget(button("Создать закрытую комнату", "secondary", new_closed))
-    row.addStretch(1)
     v.addSpacing(6)
     v.addLayout(row)
+    v.addSpacing(6)
+    v.addWidget(button("Создать закрытую комнату", "secondary", new_closed), 0, Qt.AlignLeft)
+    cloud_controls(view, v)
     v.addWidget(section("Открытая комната по названию", "Для компании в одной локальной сети или Radmin VPN. "
                         "После смены приложение перезапустится."))
     room = QLineEdit(s["room"])
@@ -461,10 +532,10 @@ def page_network(view, v):
     rrow.addWidget(button("Перейти", "secondary", apply_room))
     v.addLayout(rrow)
 
-    v.addWidget(section("Режим сети", "После смены приложение перезапустится."))
+    v.addWidget(section("Режим сети", "В локальном режиме отключаются Firebase и ретрансляторы iroh. "
+                        "После смены режима приложение перезапустится."))
     group = QButtonGroup(v.parentWidget())
-    modes = (("internet", "Интернет и локальная сеть – пробивать NAT, при необходимости через ретранслятор"),
-             ("lan", "Только локальная сеть / Radmin VPN – никаких внешних сервисов"))
+    modes = (("internet", "Интернет и локальная сеть"), ("lan", "Только локальная сеть / Radmin VPN"))
     for key, text in modes:
         rb = QRadioButton(text)
         rb.setChecked(s["network_mode"] == key)
@@ -489,9 +560,14 @@ def page_network(view, v):
         for uid, p in core.mesh.discovered().items():
             if uid not in connected:
                 rows.append((uid, "signal", c["yellow"], f"{p['name'] or '?'}  ·  в локальной сети, соединяемся…"))
+        found = {r[0] for r in rows}
+        for uid, p in core.cloud.peers.items():
+            if uid not in found:
+                rows.append((uid, "signal", c["yellow"], f"{p['name']}  ·  найден через Firebase, соединяемся…"))
+                found.add(uid)
         room = s.room_id()
         for uid, p in (s["known_peers"] or {}).items():
-            if uid not in connected and p.get("room") == room:
+            if uid not in found and p.get("room") == room:
                 rows.append((uid, "signal", c["muted"], f"{p.get('name') or '?'}  ·  не в сети"))
         for uid, icon_name, color, text in rows:
             item = QListWidgetItem(icons.icon(icon_name, color, 16), text)

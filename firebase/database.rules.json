@@ -1,0 +1,38 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "v1": {
+      "$room": {
+        "cards": {
+          ".indexOn": ["at"],
+          ".read": "auth != null && $room.matches(/^[a-f0-9]{64}$/) && query.orderByChild == 'at' && query.limitToLast != null && query.limitToLast <= 64",
+          "$slot": {
+            ".write": "auth != null && auth.uid == $slot && $room.matches(/^[a-f0-9]{64}$/)",
+            ".validate": "newData.hasChildren(['at', 'box']) && newData.getPriority() == null",
+            "at": { ".validate": "newData.isNumber() && newData.val() == now && newData.getPriority() == null" },
+            "box": { ".validate": "newData.isString() && newData.val().length <= 4096 && newData.getPriority() == null" },
+            "$other": { ".validate": false }
+          }
+        },
+        "state": {
+          "$slot": {
+            ".read": "auth != null && $room.matches(/^[a-f0-9]{64}$/)",
+            ".write": "auth != null && auth.uid == $slot && $room.matches(/^[a-f0-9]{64}$/)",
+            ".validate": "newData.isString() && newData.val().length <= 262144 && newData.getPriority() == null"
+          }
+        },
+        "post": {
+          "$slot": {
+            ".write": "auth != null && auth.uid == $slot && $room.matches(/^[a-f0-9]{64}$/)",
+            ".validate": "newData.hasChildren() && newData.getPriority() == null",
+            "$tag": {
+              ".read": "auth != null && $room.matches(/^[a-f0-9]{64}$/)",
+              ".validate": "$tag.matches(/^[a-f0-9]{32}$/) && newData.isString() && newData.val().length <= 524288 && newData.getPriority() == null"
+            }
+          }
+        }
+      }
+    }
+  }
+}

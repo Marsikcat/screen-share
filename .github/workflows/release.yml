@@ -32,6 +32,20 @@ jobs:
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup -y --no-progress
           }
+      - name: Include Firebase web configuration when provided
+        shell: pwsh
+        env:
+          FIREBASE_CONFIG_JSON: ${{ secrets.MARINCALL_FIREBASE_CONFIG }}
+        run: |
+          if ($env:FIREBASE_CONFIG_JSON) {
+            $config = $env:FIREBASE_CONFIG_JSON | ConvertFrom-Json
+            if ($config.apiKey -notmatch '^AIza[A-Za-z0-9_-]{35}$' -or
+                $config.databaseURL -notmatch '^https://[a-z0-9.-]+\.(firebaseio\.com|firebasedatabase\.app)/?$') {
+              throw 'Invalid public Firebase client configuration'
+            }
+            $config | Select-Object apiKey,databaseURL | ConvertTo-Json -Compress |
+              Set-Content -LiteralPath 'firebase-client.json' -Encoding utf8
+          }
       - name: Build
         run: python tools/build.py
       - name: Release

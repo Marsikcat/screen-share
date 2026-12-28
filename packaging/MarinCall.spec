@@ -4,6 +4,7 @@
 # resource this spec expects and wraps the result into an installer.
 # -*- mode: python ; coding: utf-8 -*-
 
+import json
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all
@@ -13,6 +14,12 @@ ICON = str(ROOT / "assets" / "icon.ico")
 VERSION_INFO = str(ROOT / "build" / "version_info.txt")
 
 datas = [(str(ROOT / "VERSION"), ".")]
+if (ROOT / "firebase-client.json").is_file():
+    # Never package a service account file or a token by accident.
+    sdk = json.loads((ROOT / "firebase-client.json").read_text(encoding="utf-8-sig"))
+    if set(sdk) != {"apiKey", "databaseURL"} or not sdk["apiKey"].startswith("AIza"):
+        raise ValueError("firebase-client.json must contain only Web apiKey and databaseURL")
+    datas.append((str(ROOT / "firebase-client.json"), "."))
 binaries = []
 hiddenimports = []
 # iroh and pywebrtc_audio load native libraries themselves (ctypes / pybind11); PyAV,

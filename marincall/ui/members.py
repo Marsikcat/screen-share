@@ -29,7 +29,8 @@ class MemberRow(QFrame):
         lay.addWidget(av)
         col = QVBoxLayout()
         col.setSpacing(0)
-        name = QLabel(elide(m["name"], 20) + (" (вы)" if m["uid"] == core.me else ""))
+        name = QLabel(("★ " if m.get("friend") else "") + elide(m["name"], 20)
+                      + (" (вы)" if m["uid"] == core.me else ""))
         name.setStyleSheet(f"color: {readable(m['color']) if m['online'] else T.c['muted']};"
                            f"font-weight: 600;")
         col.addWidget(name)
@@ -40,7 +41,9 @@ class MemberRow(QFrame):
         elif st.get("voice"):
             ch = core.store.channel(st["voice"])
             sub = f"Голос · {ch['name']}" if ch else ""
-        if sub and m["online"]:
+        if m.get("found"):
+            sub = "Firebase · соединяемся…"
+        if sub and (m["online"] or m.get("found")):
             s = QLabel(sub)
             s.setProperty("role", "hint")
             col.addWidget(s)
@@ -92,8 +95,10 @@ class MemberList(QWidget):
                 it.widget().deleteLater()
         members = self.core.members()
         online = [m for m in members if m["online"]]
-        offline = [m for m in members if not m["online"]]
-        for title, group in ((f"В СЕТИ – {len(online)}", online), (f"НЕ В СЕТИ – {len(offline)}", offline)):
+        found = [m for m in members if m.get("found")]
+        offline = [m for m in members if not m["online"] and not m.get("found")]
+        for title, group in ((f"В СЕТИ – {len(online)}", online), (f"НАЙДЕНЫ – {len(found)}", found),
+                             (f"НЕ В СЕТИ – {len(offline)}", offline)):
             if not group:
                 continue
             cap = QLabel(title)

@@ -186,6 +186,7 @@ class Store:
         self.events = {}
         self.seqs = {}              # author -> set of seqs we hold
         self.channels = {}
+        self._pending_channels = {}  # another author's Firebase snapshot can arrive first
         self.messages = {}          # channel id -> [msg] sorted by key
         self.msg_by_id = {}
         self.edits = {}             # msg id -> (ts, event id, text)
@@ -291,17 +292,17 @@ class Store:
             name = display_name(text_channel_name(ev["name"]) if ev["kind"] == "text" else ev["name"])
             self.channels[ev["id"]] = {"id": ev["id"], "kind": ev["kind"], "name": name or "канал",
                                        "topic": "", "order": ev["ts"], "deleted": False, "_v": v}
-        elif k == "ch_ren":
-            ch = self.channels.get(ev["target"])
-            if ch and v > ch["_v"]:
-                name = display_name(text_channel_name(ev["name"]) if ch["kind"] == "text" else ev["name"])
-                ch["name"] = name or ch["name"]
-                ch["topic"] = ev.get("topic", ch["topic"])
-                ch["_v"] = v
-        elif k == "ch_del":
+            for pending in self._pending_channels.pop(ev["id"], {}).values():
+                self._apply_channel_change(pending)
+        elif k in ("ch_ren", "ch_del"):
             ch = self.channels.get(ev["target"])
             if ch:
-                ch["deleted"] = True
+                self._apply_channel_change(ev)
+            else:
+                pending = self._pending_channels.setdefault(ev["target"], {})
+                prev = pending.get(k)
+                if prev is None or v > (prev["ts"], prev["id"]):
+                    pending[k] = ev
         elif k == "profile":
             cur = self.profiles.get(ev["a"])
             if cur is None or v > cur["_v"]:
@@ -331,6 +332,17 @@ class Store:
                 self.sounds[ev["id"]] = {"id": ev["id"], "name": display_name(ev["name"]),
                                          "emoji": ev["emoji"] or "🔊",
                                          "file": ev["file"], "by": ev["a"], "ts": ev["ts"]}
+
+    def _apply_channel_change(self, ev):
+        ch = self.channels[ev["target"]]
+        version = ev["ts"], ev["id"]
+        if ev["k"] == "ch_del":
+            ch["deleted"] = True
+        elif version > ch["_v"]:
+            name = text_channel_name(ev["name"]) if ch["kind"] == "text" else ev["name"]
+            ch["name"] = display_name(name) or ch["name"]
+            ch["topic"] = ev.get("topic", ch["topic"])
+            ch["_v"] = version
 
     # ── queries ─────────────────────────────────────────────────────
     @staticmethod

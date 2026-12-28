@@ -15,10 +15,10 @@ from pathlib import Path
 import iroh
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import audio, linkpreview, mailbox
+from . import audio, cloud, firebase, linkpreview, mailbox
 from .audio import files_label
 from .config import FILES_DIR, MAX_FILE, VERSION
-from .net import CAMERA_MAGIC, Mesh, make_invite, parse_invite
+from .net import CAMERA_MAGIC, Mesh, make_invite, parse_cloud_code, parse_invite
 from .store import UID_RE, Store, author_of, display_name, text_channel_name
 from .system import idle_seconds
 
@@ -114,6 +114,7 @@ class Core(QObject):
         self.mail.expire()
         self._mail_save = QTimer(self, singleShot=True, interval=1500, timeout=self.mail.save)
         self._mail_clock = 0
+        self.cloud = cloud.Cloud(self)
 
         from .party import Party
         self.party = Party(self)
@@ -132,9 +133,11 @@ class Core(QObject):
                 self._publish("profile", name=self.s["name"], color=self.s["color"])
         if (self.s.get("avatar") or "") != self.store.avatar_of(self.me):
             self._publish("avatar", file=self.s.get("avatar") or "")
+        self.cloud.start()
 
     def shutdown(self):
         self._timer.stop()
+        self.cloud.closing()
         self.party.leave()
         self.preview.stop()
         self.sender.stop()
@@ -143,6 +146,7 @@ class Core(QObject):
         self.viewer.stop()
         self.voice.shutdown()
         self.mesh.stop()
+        self.cloud.stop()
         self._mail_save.stop()
         try:
             self.mail.save()                    # what was waiting for the save timer
@@ -182,6 +186,7 @@ class Core(QObject):
 
     def _broadcast_state(self):
         self.mesh.broadcast({"t": "state", "state": self._my_state()})
+        self.cloud.dirty()
         self._update_voice_peers()
         self.voice_changed.emit()
 
@@ -190,11 +195,13 @@ class Core(QObject):
 
     def member(self, uid):
         prof = self.store.profiles.get(uid)
+        hint = self.cloud.peers.get(uid, {})
         if uid in (self.me, self.s.get("legacy_uid")):     # our 2.x archive id is still us
             name, color = self.s["name"], self.s["color"]
         else:
             hello = self.mesh.hello(uid)
-            name = (prof or {}).get("name") or display_name(str(hello.get("name") or "")[:32]) or "Участник"
+            name = (prof or {}).get("name") or display_name(str(hello.get("name") or "")[:32]) or \
+                hint.get("name") or "Участник"
             color = (prof or {}).get("color") or hello.get("color") or "#5865f2"
         state = self._my_state() if uid == self.me else self.states.get(uid, {})
         online = uid in self.online()
@@ -202,6 +209,7 @@ class Core(QObject):
         if status not in ("online", "idle", "dnd", "offline"):
             status = "online"
         return {"uid": uid, "name": name, "color": color, "online": online, "status": status,
+                "found": bool(hint) and not online, "friend": uid in self.s["friends"],
                 "state": state, "avatar": self.avatar_path(uid)}
 
     def avatar_path(self, uid):
@@ -234,8 +242,14 @@ class Core(QObject):
 
     def members(self):
         # 2.x archive authors (short ids) show up in old messages, not in the member list
-        uids = {u for u in self.store.profiles if UID_RE.match(u)} | self.online()
+        uids = {u for u in self.store.profiles if UID_RE.match(u)} | self.online() | self.cloud.peers.keys()
         return sorted((self.member(u) for u in uids), key=lambda m: m["name"].lower())
+
+    def toggle_friend(self, uid):
+        friends = set(self.s["friends"])
+        friends.symmetric_difference_update([uid])
+        self.s.set("friends", sorted(friends))
+        self.members_changed.emit()
 
     def name_of(self, uid):
         return self.member(uid)["name"]
@@ -324,6 +338,7 @@ class Core(QObject):
 
     def _mail_changed(self):
         self._mail_save.start()
+        self.cloud.dirty()
 
     def _post_mail(self, peer, events):
         """Seal new events of our conversation (and their files) for `peer`."""
@@ -599,6 +614,7 @@ class Core(QObject):
 
     def _on_addr_changed(self):
         self.mesh.broadcast({"t": "addr", "addr": {**self.mesh.my_addr, "name": self.s["name"]}})
+        self.cloud.dirty()
 
     def create_invite(self):
         if self.s.room_closed():
@@ -615,6 +631,16 @@ class Core(QObject):
 
     def join_invite(self, code):
         """Returns True if the app has to restart (a different room), False if we just dial."""
+        if code.strip().startswith("mc-"):
+            secret = parse_cloud_code(code)
+            if self.s["network_mode"] != "internet" or not self.s["firebase_enabled"] or not firebase.project(self.s):
+                raise ValueError("включите Firebase в настройках сети или запросите полный код")
+            if self.s["room_secret"] == secret:
+                self.cloud.dirty()
+                return False
+            self.s["room"], self.s["room_secret"] = "Комната друга", secret
+            self.s.save()
+            return True
         inv = parse_invite(code)
         peer = inv["peer"]
         if peer["id"] == self.me:
@@ -820,6 +846,8 @@ class Core(QObject):
     def _on_event(self, ev, live, store=None):
         store = store or self.store
         k = ev["k"]
+        if store is self.store and ev["a"] == self.me and k in cloud.META:
+            self.cloud.dirty(ev)
         if k == "msg":
             msg = store.msg_by_id[ev["id"]]
             peer = self.dm_peer.get(msg["ch"])

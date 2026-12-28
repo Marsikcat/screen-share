@@ -17,3 +17,8 @@ test_nvenc.ts
 dist/
 build/
 .build/
+.firebase/
+firebase-debug*.log
+database-debug*.log
+ui-debug*.log
+firebase-client.json

@@ -52,6 +52,23 @@ def test_messages_in_a_created_channel(tmp_path):
     assert st.channel(ch["id"]) is None
 
 
+def test_channel_changes_before_creation_survive_reload(tmp_path, monkeypatch):
+    clock = iter(range(1700000000000, 1700000000050))
+    monkeypatch.setattr("marincall.store.now_ms", lambda: next(clock))
+    a, _ = make_store(tmp_path / "a")
+    b, _ = make_store(tmp_path / "b")
+    c, key = make_store(tmp_path / "c")
+    first = a.create("ch_new", kind="text", name="first")
+    second = a.create("ch_new", kind="text", name="second")
+    rename = b.create("ch_ren", target=first["id"], name="renamed", topic="topic")
+    delete = b.create("ch_del", target=second["id"])
+    for event in (rename, delete, first, second):
+        assert c.add(event)
+    restored, _ = make_store(tmp_path / "c", key)
+    assert restored.channel(first["id"])["name"] == "renamed"
+    assert restored.channel(second["id"]) is None
+
+
 def test_only_the_author_edits_and_deletes(tmp_path):
     a, _ = make_store(tmp_path / "a")
     b, _ = make_store(tmp_path / "b")

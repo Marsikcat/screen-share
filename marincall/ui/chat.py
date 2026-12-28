@@ -271,8 +271,8 @@ class MessageList(QScrollArea):
         if ch["kind"] == "dm":
             lay.addWidget(Avatar.of(self.core.member(ch["peer"]), 72))
             lay.addWidget(label(ch["name"], "h1"))
-            lay.addWidget(label(f"Начало личной переписки. Её видите только вы и {ch['name']}: сообщения "
-                                f"идут напрямую и хранятся только на ваших компьютерах.", "muted", wrap=True))
+            lay.addWidget(label(f"Начало переписки с {ch['name']}. Сообщения для доставки офлайн "
+                                "шифруются ключом получателя.", "muted", wrap=True))
             return w
         badge = QLabel()
         badge.setFixedSize(68, 68)

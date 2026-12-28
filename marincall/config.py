@@ -60,6 +60,10 @@ DEFAULTS = {
     "room_secret": "",          # hex; empty = derived from the room name (open LAN room)
     "network_mode": "internet", # internet (relays + NAT traversal) | lan (direct only)
     "known_peers": {},          # uid -> {name, relay, addrs, seen}: reconnect over the internet
+    "firebase": {},             # public Web app configuration, never an admin credential
+    "firebase_enabled": False,
+    "firebase_mail": True,
+    "friends": [],              # local identity bookmarks, shown only in shared rooms
     "secret_key": "",           # hex ed25519 key: our identity and message signatures
     # appearance
     "theme": "dark",

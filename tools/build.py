@@ -36,7 +36,7 @@ def write_version_info(ver):
   kids=[
     StringFileInfo([StringTable('041904B0', [
       StringStruct('CompanyName', 'Marsikcat'),
-      StringStruct('FileDescription', 'MarinCall — чат, голос и демонстрация экрана без серверов'),
+      StringStruct('FileDescription', 'MarinCall – чат, голос и демонстрация экрана через iroh'),
       StringStruct('FileVersion', '{ver}'),
       StringStruct('InternalName', 'MarinCall'),
       StringStruct('LegalCopyright', 'github.com/Marsikcat/screen-share'),

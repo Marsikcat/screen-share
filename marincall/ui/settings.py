@@ -388,9 +388,9 @@ class SettingsView(QWidget):
         v.addWidget(label(APP_NAME, "h1"))
         v.addWidget(label(f"Версия {VERSION}", "muted"))
         v.addSpacing(10)
-        v.addWidget(label("Текстовые и голосовые каналы, демонстрация экрана – напрямую между "
-                          "компьютерами в локальной сети или Radmin VPN, без серверов. История "
-                          "переписки хранится у каждого участника и досинхронизируется автоматически.",
+        v.addWidget(label("Связь через iroh в интернете, локальной сети и Radmin VPN. История "
+                          "хранится на компьютерах участников. В закрытых комнатах можно включить "
+                          "поиск друзей и доставку зашифрованных сообщений через Firebase.",
                           None, wrap=True))
         v.addSpacing(14)
         link = button(f"github.com/{REPO}", "secondary",

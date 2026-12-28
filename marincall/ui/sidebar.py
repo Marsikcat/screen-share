@@ -359,6 +359,8 @@ class Sidebar(QWidget):
             m.addAction("Включить звук" if muted else "Заглушить для себя", toggle_local)
             m.addSeparator()
             m.addAction(icons.icon("at", T.c["text"], 16), "Написать лично", lambda: self.win.open_dm(uid))
+            m.addAction("Убрать из друзей" if uid in core.s["friends"] else "Добавить в друзья",
+                        lambda: core.toggle_friend(uid))
         else:
             m.addAction("Настройки голоса", lambda: self.open_settings.emit("voice"))
         m.exec(pos)
