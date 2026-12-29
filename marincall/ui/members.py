@@ -15,7 +15,7 @@ class MemberRow(QFrame):
         self.core, self.uid, self.on_dm = core, m["uid"], on_dm
         if self.uid != core.me:
             self.setCursor(Qt.PointingHandCursor)
-            self.setToolTip("Двойной щелчок – написать лично")
+            self.setToolTip("Двойной щелчок – написать лично. Профиль в меню правой кнопки.")
         self.setStyleSheet(f"MemberRow {{ border-radius: 4px; }}"
                            f"MemberRow:hover {{ background: {T.c['hover']}; }}")
         lay = QHBoxLayout(self)
@@ -47,6 +47,11 @@ class MemberRow(QFrame):
             s = QLabel(sub)
             s.setProperty("role", "hint")
             col.addWidget(s)
+        for text in core.status_lines(self.uid):
+            line = QLabel(elide(text, 23))
+            line.setProperty("role", "hint")
+            line.setToolTip(text)
+            col.addWidget(line)
         lay.addLayout(col, 1)
         if not m["online"]:
             name.setStyleSheet(f"color: {T.c['muted']}; font-weight: 500;")

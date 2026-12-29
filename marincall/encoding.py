@@ -62,7 +62,7 @@ def choose(cfg):
 
 
 class Quality:
-    """One encoder shared by all viewers. Reduce quickly, recover cautiously."""
+    """Independent history per viewer. Reduce quickly, recover cautiously."""
     def __init__(self):
         self.level = self.good = self.bad = 0
 

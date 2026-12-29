@@ -101,6 +101,8 @@ def _tone(freqs, dur=0.09, vol=0.18, gap=0.0):
 
 
 EFFECTS = {
+    "ring": _tone([720, 960, 720, 960], 0.13, 0.14, 0.065),
+    "dial": _tone([440, 440], 0.24, 0.09, 0.09),
     "join": _tone([587.3, 880.0], 0.11),
     "leave": _tone([880.0, 587.3], 0.11),
     "peer_join": _tone([659.3, 987.8], 0.08, 0.12),
@@ -143,6 +145,7 @@ class VoiceEngine(QObject):
         self._jbuf = collections.defaultdict(collections.deque)
         self._playing = {}
         self._last_rx = {}
+        self._effect_cache = {}
         self._fx = []                # [array, position]
         self._lock = threading.Lock()
         self._sbuf = collections.deque()     # screen-share sound: float32 (n, 2) chunks
@@ -253,8 +256,23 @@ class VoiceEngine(QObject):
         return time.monotonic() - self._last_rx.get(uid, 0) < 0.3
 
     def play(self, name):
-        if self.s["sounds"] and name in EFFECTS:
-            self._fx.append([EFFECTS[name], 0])
+        if not self.s["sounds"] or name not in EFFECTS:
+            return
+        path = self.s.get("effect_files", {}).get(name)
+        if path == "-":
+            return
+        samples = EFFECTS[name]
+        if path:
+            from .audio import decode
+            try:
+                item = self._effect_cache.get(name)
+                if not item or item[0] != path:
+                    item = path, decode(path, 3)
+                    self._effect_cache[name] = item
+                samples = item[1]
+            except Exception:
+                pass  # a moved or unreadable local file falls back to the built-in effect
+        self._fx.append([samples * (self.s.get("effect_volume", 80) / 100), 0])
 
     # ── clips: voice messages and the soundboard ────────────────────
     def play_clip(self, key, samples, gain=1.0, start=0, call=False):

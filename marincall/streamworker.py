@@ -150,8 +150,8 @@ class Worker:
 
     def _add_audio(self):
         a = self.out.add_stream("aac", rate=SR)
-        a.layout = "stereo"
-        a.bit_rate = 160_000
+        a.codec_context.layout = "stereo"
+        a.codec_context.bit_rate = 160_000
         self.audio = a
 
     # ── muxing ──────────────────────────────────────────────────────
@@ -187,7 +187,7 @@ class Worker:
                     try:
                         new = av.CodecContext.create(self.name, "w")
                         rate = int(self.cfg["kbps"] * (0.65 ** level))
-                        configure(new, self.name, self.size, fps, rate, vs.pix_fmt)
+                        configure(new, self.name, self.size, fps, rate, vs.codec_context.pix_fmt)
                         new.open()
                         ctx = new
                     except Exception:
@@ -202,10 +202,10 @@ class Worker:
             encoded = pts
             # checked on every frame: a window that is resized, or a capture that changes its
             # format, must not hand the encoder a picture of another size (that ends the stream)
-            if frame.format.name != "d3d11" and (frame.format.name != vs.pix_fmt
+            if frame.format.name != "d3d11" and (frame.format.name != vs.codec_context.pix_fmt
                                                  or (frame.width, frame.height) != self.size):
                 frame = reformat.reformat(frame, width=self.size[0], height=self.size[1],
-                                          format=vs.pix_fmt, interpolation="BICUBIC", threads=2)
+                                          format=vs.codec_context.pix_fmt, interpolation="BICUBIC", threads=2)
             frame.pts = pts
             frame.time_base = Fraction(1, fps)
             force = pts - key >= fps

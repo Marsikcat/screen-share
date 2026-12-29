@@ -45,7 +45,8 @@ DISCOVERY_PORT = 8890              # UDP  LAN announcements (shared by all insta
 PEER_PORT = 8891 + _OFF            # UDP  iroh QUIC: chat sync, voice, screen share — everything
 PROTOCOL = 3
 
-MAX_FILE = 25 * 1024 * 1024
+MAX_FILE = 512 * 1024 * 1024
+AUTO_FILE = 25 * 1024 * 1024
 MAX_TEXT = 4000
 
 PALETTE = ["#5865f2", "#3ba55c", "#faa61a", "#ed4245", "#eb459e",
@@ -63,7 +64,10 @@ DEFAULTS = {
     "firebase": {},             # public Web app configuration, never an admin credential
     "firebase_enabled": False,
     "firebase_mail": True,
-    "friends": [],              # local identity bookmarks, shown only in shared rooms
+    "friends": [],              # local bookmarks from earlier releases
+    "contacts": {}, "blocked": [], "rooms": {}, "active_room": "",
+    "custom_status": "", "game_activity": False, "banner": "",
+    "effect_files": {}, "effect_volume": 80,
     "secret_key": "",           # hex ed25519 key: our identity and message signatures
     # appearance
     "theme": "dark",

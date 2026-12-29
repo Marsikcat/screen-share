@@ -158,7 +158,7 @@ class Playback(QObject):
             reformatter = VideoReformatter()
             with av.open(str(self.path)) as c:
                 vs = c.streams.video[0]
-                vs.thread_type = "AUTO"
+                vs.codec_context.thread_type = "AUTO"
                 if at > 0.05:
                     c.seek(int(at / vs.time_base), stream=vs, backward=True)
                 shown = False

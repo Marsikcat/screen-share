@@ -369,6 +369,12 @@ class StreamSender(QObject):
         self.header = header        # a camera stream says so in its first bytes
         self.tap = None             # callback(bytes): our own copy (the camera self-view)
         self.proc = None
+        self.lanes = {}             # reduced-quality encoders, only while needed
+        self.links = {}             # uid -> independent congestion history
+        self._selected = set()
+        self.caps = {}
+        self.assigned = {}
+        self._retry_lane = {}
         self.outs = {}              # viewer uid -> net.OutStream
         self.running = False
         self.encoder_label = ""
@@ -403,6 +409,8 @@ class StreamSender(QObject):
     def change_audio(self, audio, apps):
         self._audio(audio, apps)
         self._send_control()
+        for lane in self.lanes.values():
+            lane.change_audio(self.audio, self.apps)
 
     def _send_control(self):
         with self._control:
@@ -417,6 +425,8 @@ class StreamSender(QObject):
     def start(self, source, quality, encoder="auto", audio="", codec="h264", adaptive=True, idle=True):
         self.stop()
         q = quality if isinstance(quality, dict) else QUALITY.get(quality, QUALITY["1080p60"])
+        self._preset = dict(q)
+        self._encoder, self._codec, self._idle = encoder, codec, idle
         self.source = source
         self._audio(audio, source.get("apps", []))
         self.quality, self.adaptive = Quality(), adaptive and not self.header
@@ -448,6 +458,9 @@ class StreamSender(QObject):
 
     def restart_viewer(self, uid):
         """A fresh stream for one viewer (they asked again: theirs stalled or broke)."""
+        for lane in self.lanes.values():
+            if uid in lane.outs:
+                return lane.restart_viewer(uid)
         if self.running and uid in self.outs:
             self.outs.pop(uid).close()
             self.outs[uid] = self.mesh.open_stream(uid, header=self.header)
@@ -457,23 +470,74 @@ class StreamSender(QObject):
         if not self.running:
             return
         now = time.monotonic()
-        if self.adaptive:
-            busy = False
-            for uid, out in list(self.outs.items()):
-                samples = self.mesh.history.get(uid)
-                last = samples[-1] if samples else {}
-                busy |= (out.size > 200000 or out.dropped > getattr(out, "prev_drop", 0)
-                         or last.get("loss", 0) > 3 or (last.get("rtt") or 0) > 260)
-                out.prev_drop = out.dropped
-            if self.quality.update(busy):
-                self._send_control()
+        if self.adaptive or self.lanes:
+            changed = False
+            for lane in list(self.lanes.values()):
+                if not lane.running:
+                    changed = True
+                    continue
+                lane.heal()
+            for group in [self, *list(self.lanes.values())]:
+                for uid, out in list(group.outs.items()):
+                    samples = self.mesh.history.get(uid)
+                    last = samples[-1] if samples else {}
+                    busy = (out.size > 200000 or out.dropped > getattr(out, "prev_drop", 0)
+                            or last.get("loss", 0) > 3 or (last.get("rtt") or 0) > 260)
+                    out.prev_drop = out.dropped
+                    if self.adaptive:
+                        changed |= self.links.setdefault(uid, Quality()).update(busy)
+            if changed:
+                self.set_viewers(self._selected)
         for uid, out in list(self.outs.items()):
             if out.failed and not out.closed and uid in self.mesh.peers_map and now - out.started > 2:
                 self.restart_viewer(uid)
 
     def set_viewers(self, uids):
         """uids of everyone watching right now: open / close their streams."""
-        uids = set(uids) if self.running else set()
+        self._selected = set(uids) if self.running else set()
+        self.caps = {u: level for u, level in self.caps.items() if u in self._selected}
+        self.links = {u: q for u, q in self.links.items() if u in self._selected}
+        groups = {}
+        for uid in self._selected:
+            q = self.links.setdefault(uid, Quality())
+            desired = max(min(q.level, 2) if self.adaptive else 0, self.caps.get(uid, 0))
+            groups.setdefault(desired, set()).add(uid)
+        main = groups.get(0, set())
+        for tier, lane in list(self.lanes.items()):
+            if not lane.running or tier not in groups:
+                if not lane.running:
+                    self._retry_lane[tier] = time.monotonic() + 30
+                self.lanes.pop(tier)
+                lane.stop()
+                lane.deleteLater()
+        for tier, viewers in groups.items():
+            if not tier:
+                continue
+            if tier not in self.lanes and time.monotonic() >= self._retry_lane.get(tier, 0):
+                # Share one encoder per tier, never allocate one worker per viewer.
+                lane = StreamSender(self.mesh)
+                q = self._preset
+                h, fps, rate = (720, 30, 2400) if tier == 1 else (360, 20, 750)
+                preset = dict(h=min(h, q["h"] or h), fps=min(fps, q["fps"]), kbps=min(rate, q["kbps"]))
+                if lane.start(dict(self.source, apps=self.apps), preset, self._encoder, self.audio,
+                              self._codec, False, self._idle):
+                    self.lanes[tier] = lane
+                else:
+                    self._retry_lane[tier] = time.monotonic() + 30
+            if tier in self.lanes:
+                self.lanes[tier].set_viewers(viewers)
+            else:
+                main.update(viewers)
+        self._assign(main)
+        assigned = {u: 0 for u in main}
+        for tier, lane in self.lanes.items():
+            assigned.update({u: tier for u in lane.outs})
+        for uid, tier in assigned.items():
+            if uid in self.assigned and self.assigned[uid] != tier:
+                self.mesh.send(uid, {"t": "tier", "level": tier})
+        self.assigned = assigned
+
+    def _assign(self, uids):
         for uid in list(self.outs):
             if uid not in uids:
                 self.outs.pop(uid).close()
@@ -660,7 +724,7 @@ class VideoDecoder(QObject):
             av1.thread_count = 2
         audio = container.streams.audio[0] if container.streams.audio and self.voice else None
         if video is not None and av1 is None:
-            video.thread_type = "SLICE"             # frame threads would add a frame of delay each
+            video.codec_context.thread_type = "SLICE"             # frame threads would add a frame of delay each
         resampler = av.AudioResampler(format="flt", layout="stereo", rate=48000) if audio else None
         from av.video.reformatter import VideoReformatter
         self._reformatter = VideoReformatter()      # reused: keeps its scaler, ~10× cheaper per frame

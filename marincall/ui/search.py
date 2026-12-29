@@ -36,7 +36,7 @@ class MessageCard(QFrame):
 
     clicked = Signal(str, str)          # channel id, message id
 
-    def __init__(self, core, msg, words=(), show_channel=True, action=None):
+    def __init__(self, core, msg, words=(), show_channel=True, action=None, full=False):
         super().__init__()
         self.cid, self.mid = msg["ch"], msg["id"]
         c = T.c
@@ -70,7 +70,7 @@ class MessageCard(QFrame):
         store = core.store_for(msg["ch"])
         text = store.text_of(msg)
         if text:
-            body = QLabel(_snippet(text, list(words)))
+            body = QLabel(_snippet(text, list(words), width=len(text) + 1 if full else 150))
             body.setWordWrap(True)
             body.setTextFormat(Qt.RichText)
             body.setStyleSheet(f"color: {c['text']};")

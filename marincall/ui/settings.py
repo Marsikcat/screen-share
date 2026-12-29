@@ -238,8 +238,9 @@ class SettingsView(QWidget):
                            f"border-radius: 10px; }}")
         c = QVBoxLayout(card)
         c.setContentsMargins(0, 0, 0, 16)
-        banner = QFrame()
-        banner.setFixedHeight(72)
+        from .profile import Banner, prepare
+        banner = Banner(self.core.banner_path(self.core.me), 100)
+        banner.setFixedHeight(100)
         banner.setStyleSheet(f"background: {self.s['color']}; border-top-left-radius: 10px;"
                              f"border-top-right-radius: 10px;")
         c.addWidget(banner)
@@ -267,7 +268,10 @@ class SettingsView(QWidget):
             if not path:
                 return
             ready = prepare_avatar(path)
-            if not ready or not self.core.set_avatar(ready):
+            ok = ready and self.core.set_avatar(ready)
+            if ready:
+                ready.unlink(missing_ok=True)
+            if not ok:
                 self.win.toast("Не получилось открыть эту картинку", "error")
                 return
             self.p_avatar.set(image=self.core.avatar_path(self.core.me))
@@ -282,6 +286,51 @@ class SettingsView(QWidget):
         drop.clicked.connect(drop_picture)
         v.addSpacing(16)
         v.addWidget(card)
+        def banner_file(clear=False):
+            fid = ""
+            if not clear:
+                path, _ = QFileDialog.getOpenFileName(self, "Баннер профиля", "",
+                                                       "Изображения (*.gif *.jpg *.jpeg *.png *.webp)")
+                if not path:
+                    return
+                ready = prepare(path, banner=True)
+                meta = self.core.import_file(ready) if ready else None
+                if ready:
+                    ready.unlink(missing_ok=True)
+                if not meta:
+                    self.win.toast("Не удалось открыть баннер", "error")
+                    return
+                fid = meta["id"]
+            self.s.set("banner", fid)
+            self.core.profile_changed()
+            banner.set_image(self.core.banner_path(self.core.me))
+
+        art = QHBoxLayout()
+        art.addWidget(button("Выбрать баннер", "secondary", lambda: banner_file()))
+        art.addWidget(button("Убрать", "link", lambda: banner_file(True)))
+        art.addStretch()
+        v.addLayout(art)
+        v.addWidget(section("Статус", "Можно добавить эмодзи. Статус виден, пока вы в сети."))
+        status = QLineEdit(self.s.get("custom_status", ""))
+        status.setMaxLength(96)
+        status.setPlaceholderText("🎮 Собираю команду")
+        status_row = QHBoxLayout()
+        status_row.addWidget(status, 1)
+        def emoji():
+            from .richtext import EmojiPicker
+            picker = EmojiPicker(self.window(), self.s)
+            picker.picked.connect(status.insert)
+            picker.popup_at(status.mapToGlobal(status.rect().topRight()))
+        status_row.addWidget(IconButton("smile_plus", "Выбрать эмодзи", 18, 30))
+        status_row.itemAt(1).widget().clicked.connect(emoji)
+        v.addLayout(status_row)
+        v.addWidget(switch_row("Показывать «Играет в…»", "Только распознанная игра в активном окне. "
+                               "Название окна и путь не передаются.", self.s.get("game_activity", False),
+                               lambda on: self._set("game_activity", on)))
+        games = QLineEdit(self.s.get("game_exes", ""))
+        games.setPlaceholderText("Дополнительные игры через запятую, например Game.exe")
+        games.setMaxLength(512)
+        v.addWidget(games)
         v.addWidget(section("Отображаемое имя", "Так вас видят остальные в чате и голосовых каналах."))
         edit = QLineEdit(self.s["name"])
         edit.setMaxLength(32)
@@ -314,6 +363,8 @@ class SettingsView(QWidget):
             if not n:
                 self.win.toast("Имя не может быть пустым", "error")
                 return
+            self.s["custom_status"] = status.text().strip()
+            self.s["game_exes"] = games.text().strip()
             self.core.set_profile(n, self._color)
             name.setText(n)
             self.p_avatar.set(name=n)
@@ -361,6 +412,59 @@ class SettingsView(QWidget):
         v.addWidget(switch_row("Звуковые эффекты", "Вход и выход из голосового канала, выключение "
                                "микрофона, новые сообщения.", self.s["sounds"],
                                lambda on: self._set("sounds", on)))
+
+        from PySide6.QtWidgets import QComboBox
+        from ..voice import EFFECTS
+        from ..audio import decode
+        from pathlib import Path
+        selected = QComboBox()
+        titles = {"message": "Сообщение", "ring": "Входящий звонок", "dial": "Исходящий звонок",
+                  "join": "Вход в канал", "leave": "Выход из канала", "peer_join": "Участник вошёл",
+                  "peer_leave": "Участник вышел", "mute": "Микрофон выключен", "unmute": "Микрофон включён",
+                  "stream": "Трансляция"}
+        for k, title in titles.items():
+            if k in EFFECTS:
+                selected.addItem(title, k)
+        v.addWidget(selected)
+        desc = label("", "hint")
+        v.addWidget(desc)
+
+        def refresh():
+            file = self.s["effect_files"].get(selected.currentData(), "")
+            desc.setText("Без звука" if file == "-" else Path(file).name if file else "Стандартный звук")
+
+        def change(path):
+            self.s["effect_files"][selected.currentData()] = path
+            self.s.save()
+            refresh()
+
+        def choose():
+            path, _ = QFileDialog.getOpenFileName(self, "Звук уведомления", "",
+                                                   "Аудио (*.wav *.ogg *.mp3 *.m4a *.flac)")
+            if not path:
+                return
+            try:
+                if not len(decode(path, 3)):
+                    raise ValueError
+            except Exception:
+                self.win.toast("Не удалось прочитать аудиофайл", "error")
+                return
+            change(path)
+
+        selected.currentIndexChanged.connect(refresh)
+        refresh()
+        row = QHBoxLayout()
+        row.addWidget(button("Выбрать файл", "secondary", choose))
+        row.addWidget(button("Послушать", "secondary", lambda: self.core.voice.play(selected.currentData())))
+        row.addWidget(button("Тишина", "link", lambda: change("-")))
+        row.addWidget(button("Сбросить", "link", lambda: change("")))
+        v.addLayout(row)
+        v.addWidget(section("Громкость уведомлений", "Свои звуки воспроизводятся с диска до 3 секунд."))
+        volume = QSlider(Qt.Horizontal)
+        volume.setRange(0, 100)
+        volume.setValue(self.s["effect_volume"])
+        volume.valueChanged.connect(lambda value: self._set("effect_volume", value))
+        v.addWidget(volume)
 
     def page_startup(self, v):
         v.addWidget(label("Запуск и трей", "h2"))

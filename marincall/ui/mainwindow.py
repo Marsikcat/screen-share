@@ -45,6 +45,9 @@ class MainWindow(QMainWindow):
     def __init__(self, core, app, start_hidden=False):
         super().__init__()
         self.core, self.app, self.s = core, app, core.s
+        self.book = core.book
+        self.call_box = None
+        self.notice_room = None
         self.quitting = False
         self.current = None
         self.last_notified = None
@@ -66,8 +69,16 @@ class MainWindow(QMainWindow):
         self.build()
         self.tray = self._make_tray()
 
-        core.toast.connect(self.toast)
-        core.notify.connect(self.on_notify)
+        if self.book:
+            self.book.switched.connect(self._switch)
+            self.book.added.connect(self._listen)
+            self.book.call_changed.connect(self._call)
+            self.book.changed.connect(self.update_badge)
+            self.book.audio_changed.connect(self._audio_strip)
+            for c in self.book.all.values():
+                self._listen(c)
+        else:
+            self._listen(core)
         core.channels_changed.connect(self._check_current)
         core.stream_changed.connect(self.update_mini)       # after the voice view has rebuilt
         core.voice_changed.connect(self.update_mini)
@@ -106,6 +117,56 @@ class MainWindow(QMainWindow):
             self.show()
             theme.style_window(self)
 
+    def _audio_strip(self):
+        voice = self.book.talking() if self.book else None
+        self.return_call.setVisible(bool(voice and voice is not self.core))
+        if voice and voice is not self.core:
+            channel = voice.channel(voice.my_voice) or {}
+            self.return_call.setText(f"На связи · {voice.room_name()} / {channel.get('name', '')} · Вернуться")
+
+    def _back_to_call(self):
+        voice = self.book.talking()
+        if voice:
+            self.book.activate(voice)
+            self.open_channel(voice.my_voice)
+
+    def _voice_owner(self):
+        return (self.book.talking() if self.book else None) or self.core
+
+    def _listen(self, core):
+        core.toast.connect(self.toast)
+        core.notify.connect(self.on_notify)
+
+    def _switch(self, core):
+        self.close_settings()
+        old = self.core
+        old.channels_changed.disconnect(self._check_current)
+        old.stream_changed.disconnect(self.update_mini)
+        old.voice_changed.disconnect(self.update_mini)
+        self.core, self.s, self.current = core, core.s, None
+        self.rebuild()
+        core.channels_changed.connect(self._check_current)
+        core.stream_changed.connect(self.update_mini)
+        core.voice_changed.connect(self.update_mini)
+        self.update_previews()
+
+    def _call(self, core):
+        from .social import CallBox
+        if self.call_box:
+            self.call_box.hide()
+            self.call_box.deleteLater()
+            self.call_box = None
+        if not core.call or self.quitting:
+            return
+        if core.call["phase"] == "active":
+            self.show_window()
+            self.open_channel("call:" + core.call["id"])
+            return
+        self.call_box = CallBox(self, core)
+        self.call_box.show()
+        if core.call["phase"] == "incoming" and self.tray and self.s["notify"] and not self.isActiveWindow():
+            self.tray.showMessage("Входящий звонок", core.name_of(core.call["uid"]), app_icon(), 10000)
+
     # ── layout ──────────────────────────────────────────────────────
     def build(self):
         root = QWidget()
@@ -137,6 +198,9 @@ class MainWindow(QMainWindow):
         b.addStretch(1)
         self.banner.hide()
         v.addWidget(self.banner)
+        self.return_call = button("", "secondary", self._back_to_call)
+        v.addWidget(self.return_call)
+        self._audio_strip()
         self.views = QStackedWidget()
         self.chat = ChatView(self.core)
         self.chat.members_toggled.connect(self._toggle_members)
@@ -157,6 +221,12 @@ class MainWindow(QMainWindow):
         self.search.open_message.connect(self.reveal_message)
         self.search.closed.connect(self.close_search)
         self.search.hide()
+        if self.book:
+            from .social import Friends, Rail
+            h.addWidget(Rail(self))
+            if self.core.direct:
+                self.friends = Friends(self)
+                self.views.addWidget(self.friends)
         h.addWidget(self.sidebar)
         h.addWidget(center, 1)
         h.addWidget(self.members)
@@ -167,7 +237,9 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(root)
         target = self.current or self.s["last_channel"]
         self.current = None
-        if not self.core.channel(target or ""):
+        if self.core.direct and not target:
+            target = "friends"
+        elif not self.core.channel(target or ""):
             texts = self.core.store.channel_list("text")
             target = texts[0]["id"] if texts else None
         if target:
@@ -184,6 +256,15 @@ class MainWindow(QMainWindow):
         self.build()
 
     def open_channel(self, cid):
+        if self.core.direct and (cid == "friends" or not self.core.channel(cid)):
+            self.current = "friends"
+            self.views.setCurrentWidget(self.friends)
+            self._responsive()
+            self.sidebar.select("friends")
+            self.s.set("last_channel", "friends")
+            self.close_settings()
+            self.update_mini()
+            return
         ch = self.core.channel(cid)
         if not ch:
             return
@@ -192,6 +273,8 @@ class MainWindow(QMainWindow):
         if ch["kind"] in ("text", "dm"):
             self.chat.set_channel(cid)
             self.views.setCurrentWidget(self.chat)
+            if self.core.direct:
+                self._responsive()
             self.s["last_channel"] = cid
             self.s.save()
         else:
@@ -202,7 +285,10 @@ class MainWindow(QMainWindow):
         self.update_mini()
 
     def _check_current(self):
-        if self.current and not self.core.channel(self.current):
+        if self.current and self.current.startswith("call:") and not self.core.channel(self.current):
+            self.open_channel(self.s["last_channel"] or ("friends" if self.core.direct else "d:text:general"))
+            return
+        if self.current and not self.core.channel(self.current) and not self.core.direct:
             texts = self.core.store.channel_list("text")
             if texts:
                 self.open_channel(texts[0]["id"])
@@ -229,7 +315,8 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "search"):
             return
         narrow = self.width() < T.px(1040)
-        self.members.setVisible(not narrow and self.search.isHidden() and self.s.get("show_members", True))
+        self.members.setVisible(not narrow and self.search.isHidden() and self.current != "friends"
+                                and self.s.get("show_members", True))
         self.chat.members_button.setChecked(not self.members.isHidden())
         self.sidebar.setVisible(self.width() >= T.px(970) or
                                 (self.search.isHidden() and self.members.isHidden()))
@@ -291,13 +378,16 @@ class MainWindow(QMainWindow):
         elif action == "toggle_deafen":
             core.toggle_deafen()
         elif action == "leave_voice":
-            core.leave_voice()
-        elif action == "join_voice":
+            self._voice_owner().leave_voice()
+        elif action == "join_voice" and not core.direct:
             cid = self.s["last_voice"] if core.store.channel(self.s["last_voice"] or "") else None
             cid = cid or next((c["id"] for c in core.store.channel_list("voice")), None)
             if cid:
                 core.join_voice(cid)
         elif action == "toggle_stream":
+            if self._voice_owner() is not core:
+                self._back_to_call()
+                core = self.core
             if core.sender.running:
                 core.stop_stream()
             else:
@@ -444,13 +534,15 @@ class MainWindow(QMainWindow):
         if self.core.do_not_disturb():
             self.sidebar.update_unread()
             return
+        source = self.sender() or self.core
         active = self.isVisible() and self.isActiveWindow()
-        if active and self.current == cid and self.stack.currentWidget() is self.root:
+        if active and source is self.core and self.current == cid and self.stack.currentWidget() is self.root:
             return
         self.core.voice.play("message")
         if not active:
             QApplication.alert(self)
             if self.s["notify"] and self.tray:
+                self.notice_room = source
                 self.last_notified = cid
                 self.tray.showMessage(title, body, app_icon(), 5000)
         self.sidebar.update_unread()
@@ -461,6 +553,8 @@ class MainWindow(QMainWindow):
             return
         cids = [c["id"] for c in self.core.store.channel_list("text")] + [c for _, c in self.core.dm_list()]
         total = sum(self.core.unread(c)[0] for c in cids if c != self.current or not self.isActiveWindow())
+        if self.book:
+            total += sum(self.book.unread(c) for c in self.book.all.values() if c is not self.core)
         tray.setToolTip(f"{APP_NAME} – непрочитанных: {total}" if total else APP_NAME)
         tray.setIcon(app_icon(badge=total > 0))
 
@@ -471,9 +565,11 @@ class MainWindow(QMainWindow):
         menu = QMenu()
         menu.addAction(f"Открыть {APP_NAME}", self.show_window)
         menu.addSeparator()
-        self.tray_mute = menu.addAction("Выключить микрофон", self.core.toggle_mute)
-        self.tray_deaf = menu.addAction("Выключить звук", self.core.toggle_deafen)
-        self.tray_leave = menu.addAction("Отключиться от голосового канала", self.core.leave_voice)
+        self.tray_mute = menu.addAction("Выключить микрофон", lambda: self.core.toggle_mute())
+        self.tray_deaf = menu.addAction("Выключить звук", lambda: self.core.toggle_deafen())
+        self.tray_leave = menu.addAction("Отключиться от голосового канала", lambda: self._voice_owner().leave_voice())
+        self.tray_accept = menu.addAction("Принять звонок", lambda: self.call_box and self.call_box.core.accept_call())
+        self.tray_decline = menu.addAction("Отклонить звонок", lambda: self.call_box and self.call_box.reject())
         menu.addSeparator()
         menu.addAction("Настройки", lambda: (self.show_window(), self.open_settings("profile")))
         menu.addAction("Выход", self.quit)
@@ -490,7 +586,10 @@ class MainWindow(QMainWindow):
         s = self.s
         self.tray_mute.setText("Включить микрофон" if s["muted"] else "Выключить микрофон")
         self.tray_deaf.setText("Включить звук" if s["deafened"] else "Выключить звук")
-        self.tray_leave.setVisible(bool(self.core.my_voice))
+        self.tray_leave.setVisible(bool(self._voice_owner().my_voice))
+        incoming = bool(self.call_box and self.call_box.core.call and self.call_box.core.call["phase"] == "incoming")
+        self.tray_accept.setVisible(incoming)
+        self.tray_decline.setVisible(incoming)
 
     def _tray_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -501,7 +600,12 @@ class MainWindow(QMainWindow):
 
     def _tray_message_clicked(self):
         self.show_window()
+        if self.call_box:
+            self.call_box.raise_()
+            return
         if self.last_notified:
+            if self.book and self.notice_room in self.book.all.values():
+                self.book.activate(self.notice_room)
             self.open_channel(self.last_notified)
 
     def show_window(self):
@@ -558,7 +662,7 @@ class MainWindow(QMainWindow):
         self.s["window"] = bytes(self.saveGeometry().toBase64()).decode()
         self.chat.save_draft()
         self.s.save()
-        self.core.shutdown()
+        (self.book or self.core).shutdown()
         if not getattr(self, "_restarting", False) and self.s.get("auto_update", True):
             updater.install_on_exit()            # a downloaded update goes in now, quietly
         if self.tray:
@@ -569,7 +673,8 @@ class MainWindow(QMainWindow):
     def _flush(self):
         try:
             self.chat.save_draft()
-            self.core.mail.save()
+            for c in self.book.all.values() if self.book else [self.core]:
+                c.mail.save()
             self.s.save()
         except Exception:
             pass

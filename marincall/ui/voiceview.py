@@ -580,7 +580,7 @@ class VoiceView(QWidget):
     def rebuild(self):
         if not self.cid:
             return
-        ch = self.core.store.channel(self.cid)
+        ch = self.core.channel(self.cid)
         if not ch:
             return
         self.title.setText(ch["name"])
@@ -766,6 +766,12 @@ class VoiceView(QWidget):
         act = QWidgetAction(m)
         act.setDefaultWidget(box)
         m.addAction(act)
+        quality = m.addMenu("Качество для меня")
+        for cap, title in enumerate(("Автоматически", "До 720p · 30 FPS", "До 360p · 20 FPS")):
+            action = quality.addAction(title)
+            action.setCheckable(True)
+            action.setChecked(s.get("stream_cap", 0) == cap)
+            action.triggered.connect(lambda checked=False, level=cap: self.core.set_stream_cap(level))
         m.addSeparator()
         if self.full is None:
             m.addAction("Во весь экран", self.open_fullscreen)

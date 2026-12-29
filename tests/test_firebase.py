@@ -243,3 +243,18 @@ def test_offline_then_iroh(tmp_path, monkeypatch):
                     await c.mesh._shutdown()
             await asyncio.sleep(0.1)
     asyncio.run(run())
+
+
+def test_idle_publication_and_expired_posts():
+    client = Memory()
+    d = new(client, secrets.token_bytes(16))
+    now = int(time.time())
+    e = mailbox.make_envelope(d.me, mailbox.Keys.seal(d.me, b"example"))
+    snapshot = (sample(), [], [e], [])
+    d.publish("alice", snapshot, now)
+    before = copy.deepcopy(client.items)
+    d.publish("alice", snapshot, now + 5)
+    assert before == client.items
+    d.publish("alice", snapshot, now + 1 + mailbox.TTL_MS // 1000)
+    assert client.items[d.room + "/post/alice"] is None
+    assert not d.post_digests

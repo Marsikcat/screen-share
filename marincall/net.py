@@ -312,6 +312,9 @@ class Mesh(QObject):
         self.on_camera = None        # the same for camera streams
         self._stopped = threading.Event()
         self._ifaces, self._neighbours = [], []
+        self.router = self
+        self.routes = {settings.room_id(): self}
+        self.contacts = False
         self._tasks = set()          # the loop keeps only weak references to tasks: we hold them
 
     def _spawn(self, coro):
@@ -322,7 +325,39 @@ class Mesh(QObject):
         return task
 
     # ── lifecycle ───────────────────────────────────────────────────
+    def attach(self, root, contacts=False):
+        """One endpoint and one asyncio loop per identity. Each room owns its QUIC connections."""
+        self.router = root
+        self.contacts = contacts
+        root.routes = {**root.routes, self.s.room_id(): self}
+        if root.ep and root.running:
+            root.loop.call_soon_threadsafe(self._attach_loop)
+
+    def _attach_loop(self):
+        root = self.router
+        if self.running or self not in root.routes.values():
+            return
+        self.loop, self.ep, self.port = root.loop, root.ep, root.port
+        self.my_addr, self.relays = root.my_addr, root.relays
+        self.running = True
+        self._maintainer = self._spawn(self._maintain())
+        self.addr_changed.emit()
+
+    def detach(self):
+        root = self.router
+        root.routes = {k: v for k, v in root.routes.items() if v is not self}
+        self.running = False
+        if self.loop and self.loop.is_running():
+            def close():
+                for p in list(self.peers_map.values()):
+                    p.conn.close(0, b"bye")
+                for task in tuple(self._tasks):
+                    task.cancel()
+            self.loop.call_soon_threadsafe(close)
+
     def start(self):
+        if self.router is not self:
+            return
         self.running = True
         threading.Thread(target=self._thread_main, daemon=True, name="iroh").start()
         if not os.environ.get("MOYDISCORD_NO_LAN"):       # tests: force the internet path
@@ -370,6 +405,9 @@ class Mesh(QObject):
         if internet:
             self.relays = iroh.RelayMode.default_mode().relay_map().urls()
         self._refresh_addr()
+        for mesh in self.routes.values():
+            if mesh is not self:
+                mesh._attach_loop()
         tasks = [self._spawn(self._accept_loop()), self._spawn(self._maintain())]
         while self.running:
             await asyncio.sleep(0.5)
@@ -377,7 +415,10 @@ class Mesh(QObject):
             t.cancel()
 
     async def _shutdown(self):
-        for p in list(self.peers_map.values()):
+        for mesh in self.routes.values():
+            if mesh is not self:
+                mesh.running = False
+        for p in [peer for mesh in self.routes.values() for peer in list(mesh.peers_map.values())]:
             try:
                 p.conn.close(0, b"bye")
             except Exception:
@@ -438,9 +479,13 @@ class Mesh(QObject):
     def dial(self, uid, relay=None, addrs=()):
         """Thread-safe: try to connect to a peer we know by key (+ hints where it might be)."""
         if self.loop and self.running:
+            if self.s["network_mode"] != "internet":
+                relay = None
             self.loop.call_soon_threadsafe(self._spawn, self._dial(uid, relay, list(addrs)))
 
     async def _dial(self, uid, relay, addrs):
+        if not self.running or uid in self.s.get("blocked", []):
+            return
         if uid == self.me or uid in self.dialing or uid in self.peers_map or not self.ep:
             return
         self.dialing.add(uid)
@@ -470,17 +515,34 @@ class Mesh(QObject):
 
     async def _handshake(self, conn, send, recv, outgoing):
         peer = Peer(conn, send, recv, outgoing)
-        await send.write_all(self._line(self.make_hello(peer.uid)))
+        if peer.uid in self.s.get("blocked", []):
+            conn.close(1, b"unavailable")
+            return
+        if outgoing:
+            await send.write_all(self._line(self.make_hello(peer.uid)))
         reader = LineReader(recv)
         raw = await asyncio.wait_for(reader.next(), 15)
         try:
             hello = json.loads(raw) if raw else None
         except ValueError:
             hello = None
-        if not self._hello_ok(peer.uid, hello):
+        room = self if outgoing else self.routes.get(str(hello.get("room", ""))) if isinstance(hello, dict) else None
+        if (not room or not room.running or not room._hello_ok(peer.uid, hello) or
+                (room.contacts and peer.uid not in room.s.get("contacts", {}) and len(room.peers_map) >= 128)):
             conn.close(1, b"wrong room")
             return
+        if not outgoing:
+            await send.write_all(self._line(room.make_hello(peer.uid)))
+        await room._connected(peer, hello, reader, outgoing)
+
+    async def _connected(self, peer, hello, reader, outgoing):
+        conn = peer.conn
         peer.hello = hello
+        if self.contacts and self.loop:
+            def expire_unknown():
+                if self.peers_map.get(peer.uid) is peer and peer.uid not in self.s["contacts"]:
+                    peer.conn.close(0, b"no request")
+            self.loop.call_later(15, expire_unknown)
         with self.lock:
             old = self.peers_map.get(peer.uid)
             if old is not None and not old.closed:
@@ -660,7 +722,11 @@ class Mesh(QObject):
         while self.running:
             await asyncio.sleep(2)
             try:
-                self._refresh_addr()
+                if self.router is self:
+                    self._refresh_addr()
+                elif self.my_addr != self.router.my_addr:
+                    self.my_addr = self.router.my_addr
+                    self.addr_changed.emit()
             except Exception:
                 pass
             now = time.time()
@@ -675,6 +741,8 @@ class Mesh(QObject):
             room = self.s.room_id()
             for uid, info in list((self.s["known_peers"] or {}).items()):
                 if uid in self.peers_map or uid in self.dialing or info.get("room") != room:
+                    continue
+                if self.contacts and self.s["contacts"].get(uid, {}).get("state") in (None, "incoming"):
                     continue
                 last, idx = self.attempts.get(uid, (0, 0))
                 if now - last < min(25, 2 ** min(idx, 5)):
@@ -708,7 +776,10 @@ class Mesh(QObject):
                 self._neighbours = radmin_neighbours()
                 next_ifaces = now + 20
             if now >= next_announce and self.ep is not None:
-                self._announce(sock)
+                for room in self.routes.values():
+                    if not room.contacts:
+                        room._ifaces, room._neighbours = self._ifaces, self._neighbours
+                        room._announce(sock)
                 next_announce = now + 2
             try:
                 data, (ip, _) = sock.recvfrom(4096)
@@ -716,7 +787,9 @@ class Mesh(QObject):
                 continue
             except OSError:
                 break
-            self._on_announcement(sock, data, ip)
+            for room in self.routes.values():
+                if not room.contacts:
+                    room._on_announcement(sock, data, ip)
         sock.close()
 
     def _announce(self, sock, only=None):
@@ -734,10 +807,19 @@ class Mesh(QObject):
             msg = json.loads(data)
         except ValueError:
             return
+        if not isinstance(msg, dict):
+            return
         uid = str(msg.get("id", ""))
         if msg.get("app") != APP_ID or msg.get("proto") != PROTOCOL or uid == self.me or not UID_RE.match(uid):
             return
-        if msg.get("room") != self.s.room_id() or not isinstance(msg.get("port"), int):
+        if not isinstance(msg.get("port"), int) or not 1 <= msg["port"] <= 65535:
+            return
+        if self.router.contacts and self.s.get("contacts", {}).get(uid, {}).get("state") in ("accepted", "outgoing"):
+            with self.router.lock:
+                now = time.time()
+                found = self.router.seen.setdefault(uid, {"first": now})
+                found.update(ip=ip, port=msg["port"], last=now, name=str(msg.get("name", ""))[:32])
+        if msg.get("room") != self.s.room_id():
             return
         now = time.time()
         with self.lock:

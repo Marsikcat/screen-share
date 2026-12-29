@@ -113,23 +113,8 @@ def avatar_pixmap(path, px):
 
 
 def prepare_avatar(path, px=256):
-    """Any picture → a small square file to share as a profile picture (None if unreadable)."""
-    import tempfile
-    from pathlib import Path
-    reader = QImageReader(str(path))
-    reader.setAutoTransform(True)                   # phone photos: honour the EXIF rotation
-    size = reader.size()
-    if not size.isValid() or size.width() > 12000 or size.height() > 12000:
-        return None
-    img = reader.read()
-    if img.isNull():
-        return None
-    side = min(img.width(), img.height())
-    img = img.copy((img.width() - side) // 2, (img.height() - side) // 2, side, side)
-    img = img.scaled(px, px, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    fmt = "png" if img.hasAlphaChannel() else "jpg"
-    out = Path(tempfile.gettempdir()) / f"marincall-avatar.{fmt}"
-    return out if img.save(str(out), fmt.upper(), 90) else None
+    from .profile import prepare
+    return prepare(path, px=px)
 
 
 class Avatar(QWidget):
@@ -139,6 +124,7 @@ class Avatar(QWidget):
         super().__init__(parent)
         self._name, self._color, self._size = name, color, size
         self._image = image
+        self._anim = None
         self.speaking = False
         self.status = None      # None | "online" | "offline"
         pad = 3 if size < 60 else 5
@@ -155,9 +141,37 @@ class Avatar(QWidget):
             self._name = name
         if color is not None:
             self._color = color
-        if image is not _KEEP:
+        if image is not _KEEP and image != self._image:
             self._image = image
+            if self._anim:
+                self._anim.stop()
+                self._anim.deleteLater()
+                self._anim = None
+            if self.isVisible():
+                self._animate_image()
         self.update()
+
+    def _animate_image(self):
+        if not self._anim and self._image:
+            from .profile import movie_for
+            px = round(self._size * self.devicePixelRatioF())
+            self._anim = movie_for(self, self._image, QSize(px, px))
+            if self._anim:
+                self._anim.frameChanged.connect(self._next_frame)
+        if self._anim:
+            self._anim.start()
+
+    def _next_frame(self, index):
+        self.update()
+
+    def showEvent(self, e):
+        self._animate_image()
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        if self._anim:
+            self._anim.stop()
+        super().hideEvent(e)
 
     def set_speaking(self, on):
         if on != self.speaking:
@@ -195,7 +209,8 @@ class Avatar(QWidget):
         if hole:
             body = body.subtracted(hole)
         dpr = self.devicePixelRatioF()
-        picture = avatar_pixmap(self._image, round(s * dpr)) if self._image else None
+        picture = self._anim.currentPixmap() if self._anim else (
+            avatar_pixmap(self._image, round(s * dpr)) if self._image else None)
         if picture is not None and not picture.isNull():
             brush = QBrush(picture)
             k = 1 / dpr                        # the picture is in device pixels

@@ -112,6 +112,51 @@ def check_layout(style):
         core.sender.running = False
         app.processEvents()
 
+        from marincall.rooms import Rooms
+        from marincall.ui.discussion import Thread
+        from marincall.voice import VoiceEngine
+        s.update(firebase_enabled=False, network_mode="lan", last_channel="", link_previews=False)
+        book = Rooms(s)
+        a = book.active
+        frame = MainWindow(a, app)
+        frame.resize(790, 560)
+        general = "d:text:general"
+        assert a.create_poll(general, "Время", ["19:00", "20:00"])
+        first = a.store.visible_messages(general)[-1]
+        a.vote(first["id"], 0)
+        discussion = Thread(frame, a, first)
+        discussion.show()
+        discussion.edit.setText("Успею")
+        discussion.post()
+        app.processEvents()
+        assert len(a.store.thread(first["id"])) == 2
+        discussion.close()
+        frame.chat.composer.input.setPlainText("Черновик")
+        b = book.enter("Вторая", "12"*16)
+        assert not frame.chat.composer.input.toPlainText()
+        book.activate(a)
+        assert frame.chat.composer.input.toPlainText() == "Черновик"
+        with patch.object(VoiceEngine, "start_input"):
+            a.receive_call("b"*64, {"id": "1"*32, "action": "invite"})
+            assert frame.call_box and not a.my_voice
+            a.accept_call()
+            assert frame.current == a.my_voice and frame.call_box is None
+            book.activate(b)
+            assert not frame.return_call.isHidden() and a.my_voice
+            frame._back_to_call()
+            a.end_call()
+            assert not a.my_voice
+        book.activate(book.direct)
+        assert frame.current == "friends"
+        frame.friends.edit.setText("c"*64)
+        frame.friends.request()
+        for page in ("profile", "notifications", "network"):
+            frame.open_settings(page)
+            app.processEvents()
+            frame.grab()
+            frame.close_settings()
+        frame.hide()
+
 
 if __name__ == "__main__":
     check_layout(sys.argv[1])

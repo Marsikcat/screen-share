@@ -65,13 +65,15 @@ class HoverToolbar(QFrame):
         self.more.clicked.connect(self._pick)
         self.reply = IconButton("reply", "Ответить", 18, 30)
         self.reply.clicked.connect(lambda: self.target and view.reply_to(self.target.msg))
+        self.thread = IconButton("message", "Открыть ветку", 18, 30)
+        self.thread.clicked.connect(self._thread)
         self.pin = IconButton("pin", "Закрепить", 18, 30)
         self.pin.clicked.connect(lambda: self.target and view.core.toggle_pin(self.target.msg["id"]))
         self.edit = IconButton("edit", "Изменить", 18, 30)
         self.edit.clicked.connect(lambda: self.target and self.target.start_edit())
         self.delete = IconButton("trash", "Удалить", 18, 30)
         self.delete.clicked.connect(lambda: self.target and view.core.delete_message(self.target.msg["id"]))
-        for b in (self.more, self.reply, self.pin, self.edit, self.delete):
+        for b in (self.more, self.reply, self.thread, self.pin, self.edit, self.delete):
             b.hover_bg = T.c["hover"]
             lay.addWidget(b)
         self.hide()
@@ -88,6 +90,11 @@ class HoverToolbar(QFrame):
         self.move(pos.x(), max(0, pos.y()))
         self.raise_()
         self.show()
+
+    def _thread(self):
+        from .discussion import open_thread
+        if self.target:
+            open_thread(self.window(), self.view.core, self.target.msg)
 
     def _react(self, emoji):
         if self.target:
@@ -794,6 +801,12 @@ class ChatView(QWidget):
         for w in (self.h_icon, self.h_name, self.h_sep, self.h_topic):
             h.addWidget(w)
         h.addStretch(1)
+        self.call_btn = button("Позвонить", "secondary", lambda: core.call_peer(core.dm_peer[self.cid]))
+        self.call_btn.hide()
+        h.addWidget(self.call_btn)
+        self.poll_btn = IconButton("poll", "Создать опрос", 21, 34)
+        self.poll_btn.clicked.connect(self._poll)
+        h.addWidget(self.poll_btn)
         h.addWidget(pins)
         h.addWidget(search)
         h.addWidget(members)
@@ -826,10 +839,14 @@ class ChatView(QWidget):
         old, self.cid = self.cid, cid
         self._offers()
         dm = ch["kind"] == "dm"
+        self.poll_btn.setVisible(not dm)
+        self.call_btn.setVisible(dm and self.core.book is not None)
         self.h_icon.setPixmap(icons.pixmap("at" if dm else "hash", T.c["muted"], 22))
         self.h_name.setText(ch["name"])
         topic = ch["topic"]
         if dm:
+            if self.core.direct:
+                self.composer.setEnabled(self.core.book.accepted(ch["peer"]))
             version = self.core.peer_version(ch["peer"])
             if version and parse_version(version) < (3, 4):
                 topic = f"у собеседника версия {version} – личные сообщения дойдут, когда он обновится"
@@ -845,6 +862,10 @@ class ChatView(QWidget):
             self.composer.show_typing(self.core.typers(cid))
         self.core.mark_read(cid)
         self.composer.input.setFocus()
+
+    def _poll(self):
+        from .discussion import create_poll
+        create_poll(self.window(), self.core, self.cid)
 
     def _offers(self):
         p = self.core.party
@@ -910,6 +931,8 @@ class ChatView(QWidget):
             if ch:
                 self.h_name.setText(ch["name"])
             if ch and ch["kind"] == "dm":
+                if self.core.direct:
+                    self.composer.setEnabled(self.core.book.accepted(ch["peer"]))
                 self.composer.set_placeholder("@" + ch["name"],
                                               offline=ch["peer"] not in self.core.mesh.peers_map)
 

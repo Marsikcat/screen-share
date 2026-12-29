@@ -30,7 +30,7 @@ FILE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # messages in user-created channels.
 ID_LIMIT = 96
 KINDS = {"msg", "edit", "del", "react", "ch_new", "ch_ren", "ch_del", "profile", "room", "avatar",
-         "pin", "embed", "sound"}
+         "pin", "embed", "sound", "poll_new", "vote", "banner"}
 FUTURE_KIND_RE = re.compile(r"^[a-z_]{1,16}$")
 FUTURE_LIMIT = 8192             # bytes: an event of a kind from a newer version, kept as it is
 
@@ -145,7 +145,25 @@ def validate(ev, legacy=False, need_sig=True):
         out["color"] = clean(ev.get("color"), 7)
     elif k == "room":
         out["name"] = clean(ev.get("name"), 48)
-    elif k == "avatar":          # a picture from the shared files, "" = back to the letter
+    elif k in ("poll_new", "vote"):
+        out["target"] = clean(ev.get("target"), ID_LIMIT)
+        if not out["target"]:
+            return None
+        if k == "poll_new":
+            values = ev.get("options")
+            if author_of(out["target"]) != a or not isinstance(values, list) or not 2 <= len(values) <= 10:
+                return None
+            if any(not isinstance(x, str) or not x.strip() or len(x) > 80 for x in values):
+                return None
+            out["options"] = [x.strip() for x in values]
+            if len(set(x.casefold() for x in out["options"])) != len(values):
+                return None
+        else:
+            index = ev.get("index")
+            if type(index) is not int or not -1 <= index < 10:
+                return None
+            out["index"] = index
+    elif k in ("avatar", "banner"):          # a picture from the shared files, "" = back to the letter
         fid = str(ev.get("file") or "")
         if fid and not FILE_ID_RE.match(fid):
             return None
@@ -194,6 +212,7 @@ class Store:
         self.reactions = {}         # msg id -> {emoji: {uid: (ts, event id, on)}}
         self.pins = {}              # msg id -> (ts, event id, pinned, by whom) — last one wins
         self.profiles = {}          # uid -> {name, color, _v}
+        self.polls, self.votes, self.replies, self.banners = {}, {}, {}, {}
         self.avatars = {}           # uid -> (ts, event id, file id or "")
         self.embeds = {}            # msg id -> {url: (ts, event id, card)}
         self.sounds = {}            # sound id (its event id) -> {id, name, emoji, file, by, ts}
@@ -275,6 +294,17 @@ class Store:
                    "text": ev["text"], "reply": ev["reply"], "files": ev["files"]}
             bisect.insort(self.messages.setdefault(ev["ch"], []), msg, key=self.sort_key)
             self.msg_by_id[msg["id"]] = msg
+            if msg["reply"]:
+                self.replies.setdefault(msg["reply"], set()).add(msg["id"])
+        elif k == "poll_new":
+            target = ev["target"]
+            old = self.polls.get(target)
+            if ev["a"] == author_of(target) and (not old or ev["s"] < old["s"]):
+                self.polls[target] = ev
+        elif k == "vote":
+            voters = self.votes.setdefault(ev["target"], {})
+            if ev["s"] > voters.get(ev["a"], (0,))[0]:
+                voters[ev["a"]] = ev["s"], ev["index"]
         elif k == "edit":
             if author_of(ev["target"]) == ev["a"]:
                 cur = self.edits.get(ev["target"])
@@ -310,10 +340,11 @@ class Store:
         elif k == "room":
             if v > self.room_name[:2]:
                 self.room_name = (*v, display_name(ev["name"]))
-        elif k == "avatar":
-            cur = self.avatars.get(ev["a"])
+        elif k in ("avatar", "banner"):
+            images = self.avatars if k == "avatar" else self.banners
+            cur = images.get(ev["a"])
             if cur is None or v > cur[:2]:
-                self.avatars[ev["a"]] = (*v, ev["file"])
+                images[ev["a"]] = (*v, ev["file"])
         elif k == "pin":                 # anyone in the room may pin, as in a small Discord server
             cur = self.pins.get(ev["target"])
             if cur is None or v > cur[:2]:
@@ -413,6 +444,34 @@ class Store:
     def last_ts(self, cid):
         msgs = self.messages.get(cid)
         return msgs[-1]["ts"] if msgs else 0
+
+    def thread(self, mid):
+        root = self.msg_by_id.get(mid)
+        if root is None:
+            return []
+        pending, seen, rows = [mid], set(), []
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            m = self.msg_by_id[key]
+            if m["ch"] == root["ch"]:
+                if key not in self.deleted:
+                    rows.append(m)
+                pending.extend(self.replies.get(key, ()))
+        return sorted(rows, key=self.sort_key)
+
+    def poll_result(self, mid):
+        poll = self.polls.get(mid)
+        if not poll or mid not in self.msg_by_id or mid in self.deleted:
+            return None
+        counts = [0] * len(poll["options"])
+        voters = self.votes.get(mid, {})
+        for _, index in voters.values():
+            if 0 <= index < len(counts):
+                counts[index] += 1
+        return poll["options"], counts, voters.get(self.me, (0, -1))[1]
 
     def avatar_of(self, uid):
         return (self.avatars.get(uid) or (0, "", ""))[2]

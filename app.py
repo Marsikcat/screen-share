@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-REQUIRED = ("PySide6", "sounddevice", "av", "numpy", "iroh", "nacl")
+REQUIRED = ("PySide6", "sounddevice", "av", "numpy", "iroh", "nacl", "PIL")
 
 
 def _missing():
@@ -124,10 +124,11 @@ def main():
         settings["name"], settings["color"] = result
         settings.save()
 
-    from marincall.core import Core
+    from marincall.rooms import Rooms
     from marincall.ui.mainwindow import MainWindow
 
-    core = Core(settings)
+    rooms = Rooms(settings)
+    core = rooms.active
     hidden = "--autostart" in args and settings["start_minimized"]
     win = MainWindow(core, app, start_hidden=hidden)
 
@@ -138,7 +139,7 @@ def main():
             conn.disconnected.connect(conn.deleteLater)
     server.newConnection.connect(on_second_instance)
 
-    core.start()
+    rooms.start()
     return app.exec()
 
 

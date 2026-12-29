@@ -329,6 +329,11 @@ class JoinDialog(Dialog):
                                    "настраивается в разделе «Сеть».", ok="Включить и войти", kind=None):
                         return
                     self.core.s.set("firebase_enabled", True)
+            if self.core.book:
+                self.core.book.join(code)
+                self.core.book.refresh_cloud()
+                self.accept()
+                return
             restart = self.core.join_invite(code)
             if not restart and code.startswith("mc-") and not self.core.cloud.directory:
                 self.core.cloud.start()

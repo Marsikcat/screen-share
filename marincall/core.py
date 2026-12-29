@@ -3,7 +3,6 @@
 import base64
 import hashlib
 import json
-import mimetypes
 import re
 import secrets
 import shutil
@@ -17,7 +16,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import audio, cloud, firebase, linkpreview, mailbox
 from .audio import files_label
-from .config import FILES_DIR, MAX_FILE, VERSION
+from .config import FILES_DIR, AUTO_FILE, VERSION
+from .transfers import Transfers
 from .net import CAMERA_MAGIC, Mesh, make_invite, parse_cloud_code, parse_invite
 from .store import UID_RE, Store, author_of, display_name, text_channel_name
 from .system import idle_seconds
@@ -26,11 +26,15 @@ IDLE_AFTER = 10 * 60          # s without keyboard or mouse: «Отошёл»
 from .stream import CAMERA, TEST_CAMERA, CameraHub, SourcePreview, StreamSender, StreamViewer, list_cameras
 from .voice import VoiceEngine
 
-FILE_CHUNK = 192 * 1024
 TYPING_TTL = 6.0
 
 
-class Core(QObject):
+from .calls import Calls
+
+
+class Core(QObject, Calls, Transfers):
+    _checked = Signal(str, object, bool)
+    _prepared = Signal(str, str, object, object)
     channels_changed = Signal()
     message_added = Signal(str, dict)       # channel id, message
     message_changed = Signal(str, str)      # channel id, message id
@@ -54,6 +58,10 @@ class Core(QObject):
     def __init__(self, settings):
         super().__init__()
         self.s = settings
+        self.direct = False
+        self.book = self.call = None
+        self._rings = {}
+        self._game = ''
         self.me = settings.uid
         FILES_DIR.mkdir(parents=True, exist_ok=True)
         key = iroh.SecretKey.from_bytes(bytes.fromhex(settings["secret_key"]))
@@ -68,6 +76,9 @@ class Core(QObject):
         self.typing = {}            # channel -> {uid: expiry}
         self.watchers = set()       # peers watching my stream
         self.wanted = {}            # file id -> set of peers already asked
+        self._limits, self._uploads = {}, set()
+        self._checked.connect(self.finish_file)
+        self._prepared.connect(self._send_prepared)
         self.downloads = {}         # file id -> {path, size, got}
         self.stream_info = ""
         self._last_typing = 0.0
@@ -120,24 +131,33 @@ class Core(QObject):
         self.party = Party(self)
         self._timer = QTimer(self, interval=1000, timeout=self._tick)
 
-    def start(self):
+    def start(self, background=False):
         self.mesh.start()
-        self.voice.start()
+        if not background:
+            self.voice.start()
         self._timer.start()
         self._drop_unused_blobs()               # sealed files left over from the last run
         if self.s.room_closed() and not self.store.room_name[2] and self.s["room"] != "Комната друга":
             self.set_room_name(self.s["room"])      # we created it: publish its name
-        if not self.store.profiles.get(self.me) or \
-                self.store.profiles[self.me]["name"] != self.s["name"]:
-            if self.s["name"]:
-                self._publish("profile", name=self.s["name"], color=self.s["color"])
+        self.sync_profile()
+        if not self.direct:
+            self.cloud.start()
+
+    def sync_profile(self):
+        if self.direct:
+            return
+        prof = self.store.profiles.get(self.me, {})
+        if self.s["name"] and (prof.get("name"), prof.get("color")) != (self.s["name"], self.s["color"]):
+            self._publish("profile", name=self.s["name"], color=self.s["color"])
+        if (self.s.get("banner") or "") != self.store.banners.get(self.me, (0, "", ""))[2]:
+            self._publish("banner", file=self.s.get("banner") or "")
         if (self.s.get("avatar") or "") != self.store.avatar_of(self.me):
             self._publish("avatar", file=self.s.get("avatar") or "")
-        self.cloud.start()
 
     def shutdown(self):
         self._timer.stop()
-        self.cloud.closing()
+        if not self.book or self.book.running:
+            self.cloud.closing()
         self.party.leave()
         self.preview.stop()
         self.sender.stop()
@@ -145,7 +165,10 @@ class Core(QObject):
         self.cameras.stop()
         self.viewer.stop()
         self.voice.shutdown()
-        self.mesh.stop()
+        if self.mesh.router is self.mesh:
+            self.mesh.stop()
+        else:
+            self.mesh.detach()
         self.cloud.stop()
         self._mail_save.stop()
         try:
@@ -157,6 +180,9 @@ class Core(QObject):
     def _my_state(self):
         return {"voice": self.my_voice, "muted": bool(self.s["muted"]),
                 "deafened": bool(self.s["deafened"]), "streaming": self.sender.running,
+                "custom": self.s.get("custom_status", ""), "game": self._game,
+                "name": self.s["name"], "color": self.s["color"],
+                "avatar": self.s.get("avatar", ""), "banner": self.s.get("banner", ""),
                 "speaking": self.voice.gate, "status": self.my_status(), "camera": self.camera.running}
 
     def my_status(self):
@@ -166,8 +192,7 @@ class Core(QObject):
     def set_status(self, status):
         self.s["status"] = status
         self.s.save()
-        self._broadcast_state()
-        self.members_changed.emit()
+        self.profile_changed()
 
     def do_not_disturb(self):
         return self.my_status() == "dnd"
@@ -181,17 +206,20 @@ class Core(QObject):
             return False
 
     def _hello_payload(self):
+        state = {} if self.direct or self.call else self._my_state()
         return {"name": self.s["name"], "color": self.s["color"], "version": VERSION,
-                "state": self._my_state()}
+                "state": state}
 
     def _broadcast_state(self):
-        self.mesh.broadcast({"t": "state", "state": self._my_state()})
+        for uid in list(self.mesh.peers_map):
+            if not self.direct or self.book.accepted(uid):
+                self.mesh.send(uid, {"t": "state", "state": self.public_state(uid)})
         self.cloud.dirty()
         self._update_voice_peers()
         self.voice_changed.emit()
 
     def online(self):
-        return set(self.mesh.peers_map) | {self.me}
+        return {u for u in self.mesh.peers_map if not self.direct or self.book.accepted(u)} | {self.me}
 
     def member(self, uid):
         prof = self.store.profiles.get(uid)
@@ -201,29 +229,58 @@ class Core(QObject):
         else:
             hello = self.mesh.hello(uid)
             name = (prof or {}).get("name") or display_name(str(hello.get("name") or "")[:32]) or \
-                hint.get("name") or "Участник"
+                hint.get("name") or self.s.get("contacts", {}).get(uid, {}).get("name") or "Участник"
             color = (prof or {}).get("color") or hello.get("color") or "#5865f2"
         state = self._my_state() if uid == self.me else self.states.get(uid, {})
+        if self.direct and state and uid != self.me:
+            name = display_name(str(state.get("name") or name)[:32])
+            color = str(state.get("color") or color)
+        if not re.fullmatch("#[0-9a-fA-F]{6}", str(color)):
+            color = "#5865f2"
         online = uid in self.online()
         status = (state.get("status") or "online") if online else "offline"
         if status not in ("online", "idle", "dnd", "offline"):
             status = "online"
         return {"uid": uid, "name": name, "color": color, "online": online, "status": status,
-                "found": bool(hint) and not online, "friend": uid in self.s["friends"],
+                "found": bool(hint) and not online, "friend": uid in self.s["friends"] or bool(self.book and self.book.accepted(uid)),
                 "state": state, "avatar": self.avatar_path(uid)}
 
     def avatar_path(self, uid):
         """The picture someone chose, if we have it (it is fetched from peers like any file)."""
         mine = uid in (self.me, self.s.get("legacy_uid"))
         fid = (self.s.get("avatar") or "") if mine else self.store.avatar_of(uid)
-        if not fid:
+        if self.direct and not mine:
+            fid = self.states.get(uid, {}).get("avatar", "")
+        if not isinstance(fid, str) or not re.fullmatch("[0-9a-f]{32}", fid):
             return None
         if fid not in self._avatar_files:
             path = self.file_path(fid)
             self._avatar_files[fid] = str(path) if path else None
             if not path:
-                self.request_file(fid)
+                self.request_file(fid, only=uid if self.direct else None)
         return self._avatar_files[fid]
+
+    def banner_path(self, uid):
+        if uid == self.me:
+            fid = self.s.get("banner")
+        elif self.direct:
+            fid = self.states.get(uid, {}).get("banner")
+        else:
+            fid = self.store.banners.get(uid, (0, "", ""))[2]
+        if isinstance(fid, str) and re.fullmatch("[0-9a-f]{32}", fid):
+            path = self.file_path(fid)
+            if path:
+                return str(path)
+            self.request_file(fid, prefer=uid, only=uid if self.direct else None)
+
+    def status_lines(self, uid):
+        state = self._my_state() if uid == self.me else self.states.get(uid, {})
+        lines = []
+        if state.get("custom"):
+            lines.append(display_name(str(state["custom"])[:96]))
+        if state.get("game"):
+            lines.append("Играет в " + display_name(str(state["game"])[:48]))
+        return lines
 
     def set_avatar(self, path):
         """path: a prepared square picture, or None to go back to the letter."""
@@ -236,8 +293,15 @@ class Core(QObject):
             self._avatar_files.pop(fid, None)
         self.s["avatar"] = fid
         self.s.save()
-        self._publish("avatar", file=fid)
+        self.profile_changed()
+        return True
+
+    def profile_changed(self):
+        self.sync_profile()
+        self._broadcast_state()
         self.members_changed.emit()
+        if self.book:
+            self.book.sync_profile(self)
         return True
 
     def members(self):
@@ -257,10 +321,11 @@ class Core(QObject):
     def set_profile(self, name, color):
         self.s["name"], self.s["color"] = name, color
         self.s.save()
-        self._publish("profile", name=name, color=color)
-        self.members_changed.emit()
+        self.profile_changed()
 
     def room_name(self):
+        if self.direct:
+            return "Друзья"
         return self.store.display_room_name(self.s["room"])
 
     # ── direct messages ─────────────────────────────────────────────
@@ -317,13 +382,17 @@ class Core(QObject):
         if cid and cid.startswith("dm:"):
             uid = self.dm_peer.get(cid)
             return {"id": cid, "kind": "dm", "name": self.name_of(uid), "topic": "", "peer": uid} if uid else None
-        return self.store.channel(cid)
+        if self.call and cid == "call:" + self.call["id"] and self.call["phase"] == "active":
+            return {"id": cid, "kind": "voice", "name": self.name_of(self.call["uid"]), "topic": ""}
+        return None if self.direct else self.store.channel(cid)
 
     def peer_version(self, uid):
         return str(self.mesh.hello(uid).get("version") or "")
 
     def _accept_dm(self, uid, ev):
         """Only the two of us write into our conversation, and only into it."""
+        if uid in self.s.get("blocked", []):
+            return False
         if not isinstance(ev, dict) or ev.get("a") not in (self.me, uid):
             return False
         if ev.get("k") not in ("msg", "edit", "del", "react", "pin", "embed"):
@@ -613,6 +682,8 @@ class Core(QObject):
             self.s.save()
 
     def _on_addr_changed(self):
+        if self.direct:
+            return
         self.mesh.broadcast({"t": "addr", "addr": {**self.mesh.my_addr, "name": self.s["name"]}})
         self.cloud.dirty()
 
@@ -664,9 +735,16 @@ class Core(QObject):
 
     # ── mesh events ─────────────────────────────────────────────────
     def _on_peer_up(self, uid):
+        if self.direct:
+            self.book.contact_up(uid)
+            self.members_changed.emit()
+            return
         hello = self.mesh.hello(uid)
         self._set_state(uid, hello.get("state") or {})
         self._remember(uid, {**(hello.get("addr") or {}), "name": hello.get("name")})
+        if self.book and uid in self.s.get("contacts", {}) and uid not in self.book.direct.mesh.peers_map:
+            addr = hello.get("addr") or {}
+            self.book.direct.mesh.dial(uid, addr.get("relay"), addr.get("addrs", []))
         self.mesh.send(uid, {"t": "vv", "v": self.store.vector()})
         # peer exchange: whoever joins through one of us learns about everyone else
         known = self.s["known_peers"] or {}
@@ -682,9 +760,11 @@ class Core(QObject):
         self.members_changed.emit()
 
     def _on_peer_down(self, uid):
+        if self.call and self.call['uid'] == uid:
+            self.end_call(False)
         self._set_state(uid, None)
         for fid, dl in list(self.downloads.items()):
-            if dl.get("from") == uid:                # it was coming from them: ask someone else
+            if dl.get("from") == uid and not dl.get("verifying"):                # it was coming from them: ask someone else
                 self._restart_download(fid)
         self.cam_watchers.discard(uid)
         self.camera.set_viewers(self._cam_watcher_uids())
@@ -702,6 +782,13 @@ class Core(QObject):
             self.states.pop(uid, None)
             state = {}
         else:
+            if not isinstance(state, dict):
+                return
+            if not isinstance(state.get("voice"), str):
+                state = dict(state, voice=None)
+            if str(state.get("voice", "")).startswith("call:") and not (self.call and self.call["uid"] == uid
+                    and state["voice"] == "call:" + self.call["id"]):
+                state = dict(state, voice=None, streaming=False, camera=False)
             self.states[uid] = state
         if self.my_voice:
             was_here = old.get("voice") == self.my_voice
@@ -726,7 +813,18 @@ class Core(QObject):
 
     def _on_received(self, uid, msg):
         t = msg.get("t")
-        if t == "party":
+        if uid in self.s.get("blocked", []):
+            return
+        if self.direct:
+            if t == "friend":
+                self.book.friend_event(uid, msg)
+                return
+            if not self.book.accepted(uid) or t not in ("dm_ev", "dm_vv", "dm_read", "file", "file_get",
+                    "file_missing", "state", "typing", "call", "watch", "tier", "cam", "sb", "spk", "addr", "party"):
+                return
+        if t == "call":
+            self.receive_call(uid, msg)
+        elif t == "party":
             self.party.receive(uid, msg)
         elif t == "hello":
             self._set_state(uid, msg.get("state") or {})
@@ -788,11 +886,16 @@ class Core(QObject):
             self.camera.set_viewers(self._cam_watcher_uids())
             if again:                       # asked again: their picture stalled — a fresh stream
                 self.camera.restart_viewer(uid)
+        elif t == "tier" and self.viewer.uid == uid and self._may_heal(("tier", uid), 1):
+            self.viewer.watch(uid)
         elif t == "watch":
             if msg.get("on") and (not self.sender.running or not self.my_voice or
                                   self.states.get(uid, {}).get("voice") != self.my_voice):
                 return
-            again = bool(msg.get("on")) and uid in self.watchers
+            again = bool(msg.get("on")) and uid in self.watchers and not msg.get("preference")
+            cap = msg.get("cap", 0)
+            if type(cap) is int and cap in (0, 1, 2):
+                self.sender.caps[uid] = cap
             (self.watchers.add if msg.get("on") else self.watchers.discard)(uid)
             self.sender.set_viewers(self._watcher_uids())
             if again:
@@ -807,11 +910,13 @@ class Core(QObject):
         elif t == "addr" and isinstance(msg.get("addr"), dict):
             self._remember(uid, msg["addr"])
         elif t == "file_get":
-            self._serve_file(uid, str(msg.get("id", "")))
+            self._serve_file(uid, str(msg.get("id", "")), msg.get("off", 0))
         elif t == "file":
             self._receive_chunk(uid, msg)
         elif t == "file_missing":
-            self.request_file(str(msg.get("id", "")))
+            fid = str(msg.get("id", ""))
+            if self.downloads.get(fid, {}).get("from") == uid:
+                self._restart_download(fid, retry=False)
         elif t == "mail" and isinstance(msg.get("e"), list):
             self._on_mail(uid, msg["e"][:300])
         elif t == "mail_ids" and isinstance(msg.get("ids"), list):
@@ -832,13 +937,16 @@ class Core(QObject):
         ev = store.create(event_kind, **payload)
         if ev:
             if store is self.store:
-                self.mesh.broadcast({"t": "ev", "e": [ev]})
+                if not self.direct:
+                    self.mesh.broadcast({"t": "ev", "e": [ev]})
             else:                      # a conversation: to that one person, never gossiped
                 peer = next(u for u, st in self.dms.items() if st is store)
+                if self.direct and not self.book.accepted(peer):
+                    return
                 if peer in self.mesh.peers_map:
                     self.mesh.send(peer, {"t": "dm_ev", "e": [ev]})
                     self._mark_delivered(peer, [ev["s"]])
-                else:                  # offline: sealed for them, carried by whoever is online
+                elif not self.direct:  # contact-only DMs sync through their direct vector on reconnect
                     self._post_mail(peer, [ev])
             self._on_event(ev, live=True, store=store)
         return ev
@@ -852,13 +960,15 @@ class Core(QObject):
             msg = store.msg_by_id[ev["id"]]
             peer = self.dm_peer.get(msg["ch"])
             for f in msg["files"]:
-                if not self.file_path(f["id"]):
+                if 0 <= f["size"] <= AUTO_FILE and not self.file_path(f["id"]):
                     self.request_file(f["id"], prefer=msg["author"], only=peer)
             self.typing.get(msg["ch"], {}).pop(msg["author"], None)
             self.message_added.emit(msg["ch"], msg)
             if live and msg["author"] != self.me:
                 self._maybe_notify(msg, store)
-        elif k in ("edit", "react", "pin"):
+            if msg.get("reply"):
+                self.message_changed.emit(msg["ch"], msg["reply"])
+        elif k in ("edit", "react", "pin", "poll_new", "vote"):
             m = store.msg_by_id.get(ev["target"])
             if m:
                 self.message_changed.emit(m["ch"], m["id"])
@@ -866,6 +976,8 @@ class Core(QObject):
             m = store.msg_by_id.get(ev["target"])
             if m:
                 self.message_removed.emit(m["ch"], m["id"])
+                if m.get("reply"):
+                    self.message_changed.emit(m["ch"], m["reply"])
         elif k in ("ch_new", "ch_ren", "ch_del"):
             if k == "ch_del" and ev["target"] == self.my_voice:
                 self.leave_voice()
@@ -874,7 +986,7 @@ class Core(QObject):
             self.members_changed.emit()
         elif k == "room":
             self.room_changed.emit()
-        elif k == "avatar":
+        elif k in ("avatar", "banner"):
             if ev["file"] and not self.file_path(ev["file"]):
                 self.request_file(ev["file"], prefer=ev["a"])
             self.members_changed.emit()
@@ -945,17 +1057,55 @@ class Core(QObject):
 
     # ── text actions ────────────────────────────────────────────────
     def send_message(self, cid, text, files=(), reply=None):
+        if self.dm_peer.get(cid) in self.s.get("blocked", []):
+            self.toast.emit("Собеседник заблокирован", "error")
+            return
+        if self.direct and not self.book.accepted(self.dm_peer.get(cid)):
+            self.toast.emit("Сначала добавьте собеседника в друзья", "error")
+            return
+        files = list(files)[:10]
+        if files and any(Path(p).is_file() and Path(p).stat().st_size > 4 * 1024**2 for p in files):
+            def prepare():
+                metas = [m for m in map(self.import_file, files) if m]
+                self._prepared.emit(cid, text, metas, reply)
+            self.toast.emit("Подготавливаем вложения…", "info")
+            threading.Thread(target=prepare, daemon=True).start()
+            return
         metas = []
         for path in files:
             meta = self.import_file(path)
             if meta:
                 metas.append(meta)
+        self._send_prepared(cid, text, metas, reply)
+
+    def _send_prepared(self, cid, text, metas, reply):
+        if not self.channel(cid):
+            return
         text = text.strip()
         if text or metas:
             ev = self._publish("msg", store=self.store_for(cid), ch=cid, text=text, reply=reply, files=metas)
             self.mark_read(cid)
             if ev:
                 self._make_previews(ev["id"], text)
+
+    def create_poll(self, cid, question, options):
+        ch = self.store.channel(cid)
+        if not ch or ch["kind"] != "text" or self.direct or not question.strip():
+            return False
+        options = [s.strip() for s in options]
+        if not 2 <= len(options) <= 10 or any(not s or len(s) > 80 for s in options) or len(
+                {s.casefold() for s in options}) != len(options):
+            return False
+        msg = self._publish("msg", ch=cid, text="📊 " + question.strip()[:200])
+        if msg:
+            self._publish("poll_new", target=msg["id"], options=options)
+            self.mark_read(cid)
+        return bool(msg)
+
+    def vote(self, mid, index):
+        result = self.store.poll_result(mid)
+        if result and 0 <= index < len(result[0]):
+            self._publish("vote", target=mid, index=-1 if result[2] == index else index)
 
     def edit_message(self, mid, text):
         if author_of(mid) == self.me:
@@ -1133,9 +1283,18 @@ class Core(QObject):
         return [u for u, exp in self.typing.get(cid, {}).items() if exp > now]
 
     def _tick(self):
+        self.call_tick()
         self._idle_check += 1
         if self._idle_check >= 5:                # every 5 s: away from the keyboard?
             self._idle_check = 0
+            if not self.book or self.book.active is self:
+                from .presence import current_game
+                game = current_game(self.s)
+                for c in self.book.all.values() if self.book else [self]:
+                    if game != c._game:
+                        c._game = game
+                        c._broadcast_state()
+                        c.members_changed.emit()
             idle = idle_seconds() > IDLE_AFTER
             if idle != self._auto_idle:
                 self._auto_idle = idle
@@ -1182,18 +1341,30 @@ class Core(QObject):
         return sorted(uids, key=lambda u: self.name_of(u).lower())
 
     def join_voice(self, cid):
+        if self.direct and not (self.call and self.call["phase"] == "active" and cid == "call:" + self.call["id"]):
+            return
+        if self.book:
+            previous = self.book.talking()
+            if previous and previous is not self:
+                previous.leave_voice(quiet=True)
         if self.my_voice == cid:
             return
         if self.my_voice:
             self.leave_voice(quiet=True)
         self.my_voice = cid
-        self.s["last_voice"] = cid
+        if not cid.startswith("call:"):
+            self.s["last_voice"] = cid
         self.s.save()
         self.voice.start_input()
         self.voice.play("join")
         self._broadcast_state()
+        if self.book:
+            self.book.audio_changed.emit()
 
     def leave_voice(self, quiet=False):
+        if self.my_voice and self.my_voice.startswith("call:") and self.call:
+            self.end_call()
+            return
         if not self.my_voice:
             return
         self.stop_stream()
@@ -1204,8 +1375,16 @@ class Core(QObject):
         if not quiet:
             self.voice.play("leave")
         self._broadcast_state()
+        if self.book:
+            if self.book.active is not self and self.voice.running:
+                self.voice.shutdown()
+            self.book.audio_changed.emit()
 
     def toggle_mute(self):
+        if self.book and (owner := self.book.talking()) and owner is not self:
+            owner.toggle_mute()
+            self.voice_changed.emit()
+            return
         if self.s["deafened"]:
             self.s["deafened"] = False
             self.s["muted"] = False
@@ -1216,6 +1395,10 @@ class Core(QObject):
         self._broadcast_state()
 
     def toggle_deafen(self):
+        if self.book and (owner := self.book.talking()) and owner is not self:
+            owner.toggle_deafen()
+            self.voice_changed.emit()
+            return
         self.s["deafened"] = not self.s["deafened"]
         self.s.save()
         self.voice.play("mute" if self.s["deafened"] else "unmute")
@@ -1290,7 +1473,11 @@ class Core(QObject):
         self._broadcast_state()
 
     def _on_local_speaking(self, on):
-        self.mesh.broadcast({"t": "spk", "on": on})
+        if self.direct or self.call:
+            for uid in self.voice.targets:
+                self.mesh.send(uid, {"t": "spk", "on": on})
+        else:
+            self.mesh.broadcast({"t": "spk", "on": on})
         self.speaking_changed.emit(self.me, on)
 
     def is_speaking(self, uid):
@@ -1353,8 +1540,13 @@ class Core(QObject):
         self._want_watch = uid
         self._heal_fails = []
         self.viewer.watch(uid)
-        self.mesh.send(uid, {"t": "watch", "on": True})
+        self.mesh.send(uid, {"t": "watch", "on": True, "cap": self.s.get("stream_cap", 0)})
         self.stream_changed.emit()
+
+    def set_stream_cap(self, cap):
+        self.s.set("stream_cap", cap)
+        if self.viewer.uid:
+            self.mesh.send(self.viewer.uid, {"t": "watch", "on": True, "preference": True, "cap": cap})
 
     def unwatch(self):
         self._want_watch = None
@@ -1368,7 +1560,7 @@ class Core(QObject):
         """Start over with the stream we are watching: a fresh decoder, a fresh stream from them."""
         self.viewer.watch(uid)
         self.viewer.stalled = True
-        self.mesh.send(uid, {"t": "watch", "on": True, "again": True})
+        self.mesh.send(uid, {"t": "watch", "on": True, "again": True, "cap": self.s.get("stream_cap", 0)})
         self.stream_changed.emit()
 
     def _on_viewer_closed(self, uid):
@@ -1434,9 +1626,16 @@ class Core(QObject):
     def _kept_files(self):
         """Files the cache cleanup must not touch: what I sent (I may be the only one who has
         it), avatars and soundboard sounds (small, shown everywhere)."""
-        keep = {self.s.get("avatar") or ""}
+        if self.book:
+            return set().union(*(c._room_files() for c in list(self.book.all.values())))
+        return self._room_files()
+
+    def _room_files(self):
+        keep = {self.s.get("avatar") or "", self.s.get("banner") or ""}
+        keep.update(dl["path"].name for dl in list(self.downloads.values()))
         for st in (self.store, *list(self.dms.values())):      # may run off the UI thread
             keep.update(v[2] for v in list(st.avatars.values()))
+            keep.update(v[2] for v in list(st.banners.values()))
             keep.update(getattr(st, "sound_files", lambda: ())())
             for msgs in list(st.messages.values()):
                 for m in list(msgs):
@@ -1469,7 +1668,7 @@ class Core(QObject):
         keep = self._kept_files()
         freed = 0
         for p in list(FILES_DIR.iterdir()) if FILES_DIR.exists() else ():
-            if p.name in keep or p.stem in self.downloads:
+            if p.name in keep or p.stem in self.downloads or p.suffix == ".import":
                 continue
             try:
                 size = p.stat().st_size
@@ -1481,121 +1680,3 @@ class Core(QObject):
         shutil.rmtree(tmp, ignore_errors=True)
         self.cache_cleared.emit()
         return freed
-
-    def import_file(self, path):
-        path = Path(path)
-        try:
-            size = path.stat().st_size
-        except OSError:
-            return None
-        if size > MAX_FILE:
-            self.toast.emit(f"«{path.name}» больше 25 МБ", "error")
-            return None
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        fid = h.hexdigest()[:32]
-        dest = FILES_DIR / fid
-        if not dest.exists():
-            shutil.copyfile(path, dest)
-        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        return {"id": fid, "name": path.name[:120], "size": size, "type": ctype}
-
-    def request_file(self, fid, prefer=None, only=None):
-        """only: a file from a direct message is asked of that person alone."""
-        if not re.fullmatch(r"[0-9a-f]{32}", fid) or self.file_path(fid) or fid in self.downloads:
-            return
-        if only:
-            self._private_files[fid] = only
-        only = only or self._private_files.get(fid)
-        asked = self.wanted.setdefault(fid, set())
-        peers = [u for u in list(self.mesh.peers_map) if u not in asked and (only is None or u == only)]
-        if prefer in peers:
-            peers.remove(prefer)
-            peers.insert(0, prefer)
-        if peers:
-            asked.add(peers[0])
-            self.mesh.send(peers[0], {"t": "file_get", "id": fid})
-
-    def _serve_file(self, uid, fid):
-        path = self.file_path(fid) if re.fullmatch(r"[0-9a-f]{32}", fid) else None
-        if not path:
-            self.mesh.send(uid, {"t": "file_missing", "id": fid})
-            return
-
-        def run():
-            size = path.stat().st_size
-            with open(path, "rb") as f:
-                off = 0
-                while True:
-                    chunk = f.read(FILE_CHUNK)
-                    if self.mesh.send(uid, {"t": "file", "id": fid, "off": off, "size": size,
-                                         "data": base64.b64encode(chunk).decode(),
-                                         "end": off + len(chunk) >= size}) is False:
-                        break
-                    off += len(chunk)
-                    if off >= size:
-                        break
-
-        threading.Thread(target=run, daemon=True).start()
-
-    def _restart_download(self, fid):
-        """A transfer that broke off: forget the half, ask the next peer that may have it —
-        or the same one again if nobody else is left (it may just have hiccupped)."""
-        dl = self.downloads.pop(fid, None)
-        if dl is not None:
-            try:
-                dl["path"].unlink(missing_ok=True)
-            except OSError:
-                pass
-            asked = self.wanted.setdefault(fid, set())
-            src = dl.get("from")
-            if src not in self.mesh.peers_map or not [u for u in self.mesh.peers_map
-                                                      if u not in asked and u != src]:
-                asked.discard(src)
-        self.request_file(fid)
-
-    def _check_downloads(self):
-        now = time.monotonic()
-        for fid, dl in list(self.downloads.items()):
-            if now - dl.get("at", now) > 30:          # the sender went quiet
-                self._restart_download(fid)
-
-    def _receive_chunk(self, uid, msg):
-        fid = str(msg.get("id", ""))
-        if fid not in self.wanted or not re.fullmatch(r"[0-9a-f]{32}", fid):
-            return
-        try:
-            size, off = int(msg.get("size") or 0), int(msg.get("off", -1))
-            data = base64.b64decode(msg.get("data") or "", validate=True)
-        except (TypeError, ValueError):
-            return
-        if size > MAX_FILE:
-            return
-        dl = self.downloads.setdefault(fid, {"path": FILES_DIR / f"{fid}.part", "got": 0, "from": uid})
-        if dl.get("from") != uid or off != dl["got"]:
-            return  # a second sender, or out of order: ignore
-        dl["at"] = time.monotonic()
-        if dl["got"] + len(data) > MAX_FILE:
-            self._restart_download(fid)
-            return
-        with open(dl["path"], "ab" if dl["got"] else "wb") as f:
-            f.write(data)
-        dl["got"] += len(data)
-        if msg.get("end"):
-            self.downloads.pop(fid, None)
-            with open(dl["path"], "rb") as f:
-                ok = hashlib.sha256(f.read()).hexdigest()[:32] == fid
-            if ok:
-                dl["path"].replace(FILES_DIR / fid)
-                self.wanted.pop(fid, None)
-                self.file_ready.emit(fid)
-                if fid in self.mail.blobs:
-                    self._unseal(fid)
-                if fid in self._avatar_files:          # someone's picture arrived
-                    self._avatar_files.pop(fid)
-                    self.members_changed.emit()
-            else:
-                dl["path"].unlink(missing_ok=True)
-                self.request_file(fid)

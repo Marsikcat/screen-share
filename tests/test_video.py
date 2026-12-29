@@ -12,10 +12,10 @@ from marincall.voice import SR
 def make_video(path, seconds=2, sound=True):
     with av.open(str(path), "w") as out:
         vs = out.add_stream("libx264", rate=30)
-        vs.width, vs.height, vs.pix_fmt = 160, 120, "yuv420p"
+        vs.codec_context.width, vs.codec_context.height, vs.codec_context.pix_fmt = 160, 120, "yuv420p"
         a = out.add_stream("aac", rate=48000) if sound else None
         if a is not None:
-            a.layout = "stereo"
+            a.codec_context.layout = "stereo"
         for i in range(seconds * 30):
             img = np.full((120, 160, 3), (i * 4) % 255, np.uint8)
             f = av.VideoFrame.from_ndarray(img, format="rgb24")

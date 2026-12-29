@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -52,6 +53,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
+    _token_lock = threading.Lock()
+    _sessions = {}  # all rooms of the same identity and project reuse one short-lived token
+
     def __init__(self, value, identity, *, folder=DATA, emulator=False):
         settings = config(value)
         self.url = settings["databaseURL"]
@@ -69,6 +73,7 @@ class Client:
         self.opener = urllib.request.build_opener(_NoRedirect())
         self.slot = self.token = ""
         self.until = 0
+        self.requests = self.sent = self.received = 0
 
     def _request(self, method, url, data=None, limit=400_000):
         headers = {"Content-Type": "application/json"}
@@ -76,10 +81,13 @@ class Client:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         elif method != "GET":
             data = json.dumps(data, separators=(",", ":")).encode()
+        self.requests += 1
+        self.sent += len(data or b"")
         req = urllib.request.Request(url, data, headers, method=method)
         try:
             with self.opener.open(req, timeout=7) as res:
                 raw = res.read(limit + 1)
+                self.received += len(raw)
             if len(raw) > limit:
                 raise CloudError("Слишком большой ответ Firebase")
             return json.loads(raw) if raw else None
@@ -92,6 +100,7 @@ class Client:
                 return None
             if ex.code in (401, 403):
                 self.until = 0
+                self._sessions.pop((self.path, self.key), None)
                 raise CloudError("Доступ запрещён. Проверьте проект и правила базы") from None
             if ex.code == 429 or b"TOO_MANY_ATTEMPTS" in error:
                 raise CloudError("Достигнут лимит запросов Firebase") from None
@@ -100,6 +109,19 @@ class Client:
             raise CloudError(f"Ошибка Firebase (HTTP {ex.code}). Проверьте адрес базы и apiKey") from None
 
     def login(self):
+        if self.token and time.monotonic() < self.until:
+            return self.slot
+        with self._token_lock:
+            key = self.path, self.key
+            cached = self._sessions.get(key)
+            if cached and time.monotonic() < cached[2] and self.path.exists():
+                self.slot, self.token, self.until = cached
+            else:
+                self._login()
+                self._sessions[key] = self.slot, self.token, self.until
+            return self.slot
+
+    def _login(self):
         if self.token and time.monotonic() < self.until:
             return self.slot
         try:

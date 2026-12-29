@@ -18,11 +18,11 @@ from nacl.secret import SecretBox
 from nacl.signing import SigningKey, VerifyKey
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import firebase
+from . import firebase, mailbox
 from .net import N0_RELAY
 from .store import UID_RE, display_name
 
-META = {"room", "profile", "avatar", "ch_new", "ch_del", "ch_ren"}
+META = {"room", "profile", "avatar", "banner", "ch_new", "ch_del", "ch_ren"}
 POLL = 15
 HEARTBEAT = 60
 LIFETIME = 150
@@ -84,6 +84,12 @@ class Directory:
         self.cursor = 0
         self.versions = {}
         self.live = {}
+        self.last_sync = 0
+        self.wait = POLL
+        self.failures = 0
+        self.post_digests = {}
+        self.sync_at = {}
+        self.overflow = False
         self.stopped = threading.Event()
 
     def _tag(self, uid):
@@ -113,7 +119,13 @@ class Directory:
         addr, events, envelopes, receipts = data
         grouped, sizes = {}, {}
         overflow = False
+        cutoff = now * 1000 - mailbox.TTL_MS
+        # The author can remove only their own stale payloads. Keep signed channel
+        # metadata and avoid writing expired envelopes back on a later heartbeat.
+        receipts = [r for r in receipts if r.get("ts", 0) >= cutoff]
         for env in envelopes if self.mail else ():
+            if env.get("ts", 0) < cutoff:
+                continue
             tag = self._tag(env["to"])
             size = sizes.get(tag, 0) + len(_json(env)) + 1
             if size > 380_000 or len(grouped.get(tag, [])) >= 200:
@@ -135,7 +147,12 @@ class Directory:
         if (slot, rev) != self.sent:
             if len(_json(state)) > 190_000:
                 raise firebase.CloudError("Объём данных превышает лимит синхронизации комнаты")
-            patch["post/" + slot] = {t: self._wrap(items) for t, items in grouped.items()} or None
+            if not self.sent or self.sent[0] != slot or not grouped:
+                patch["post/" + slot] = {t: self._wrap(items) for t, items in grouped.items()} or None
+            else:
+                for t in self.post_digests.keys() | grouped.keys():
+                    if self.post_digests.get(t) != state["posts"].get(t):
+                        patch[f"post/{slot}/{t}"] = self._wrap(grouped[t]) if t in grouped else None
             patch["state/" + slot] = self._wrap(state)
         card = {"id": self.me, "rev": rev, "relay": _relay(addr.get("relay")),
                 "addrs": public_addrs(addr.get("addrs")), "name": addr["name"][:32], "status": addr["status"]}
@@ -148,6 +165,7 @@ class Directory:
             # One atomic multi-path write. A disconnect cannot leave the new mail unadvertised.
             self.client.request("PATCH", self.room, patch)
             self.sent = slot, rev
+            self.post_digests = state["posts"]
             self.published = now
             self.previous = slot, card
         return overflow
@@ -155,7 +173,7 @@ class Directory:
     def poll(self):
         params = {"orderBy": '"at"', "limitToLast": 64}
         if self.cursor:
-            params["startAt"] = self.cursor  # inclusive: events can have the same timestamp
+            params["startAt"] = self.cursor  # repeat boundary once to catch same-ms writes
         entries = self.client.request("GET", self.room + "/cards", **params) or {}
         now = int(time.time())
         cursor = self.cursor
@@ -196,11 +214,18 @@ class Directory:
                 if all(isinstance(x, list) for x in (state["events"], batch, receipts)):
                     updates.append((uid, state["events"], batch, receipts))
                     self.versions[slot] = card["rev"]
+                    self.sync_at[slot] = now
             except (ValueError, KeyError, TypeError, AttributeError, CryptoError, RecursionError, OverflowError):
                 continue  # isolate malformed slots from the rest of the room
         self.live = {u: p for u, p in self.live.items() if now - p["time"] <= LIFETIME}
+        for key in list(self.sync_at):
+            if now - self.sync_at[key] >= 86400:
+                self.versions.pop(key, None)
+                del self.sync_at[key]
         if not again:
-            self.cursor = cursor
+            # Stop downloading the same encrypted card every idle poll. A boundary is
+            # re-read once before advancing beyond it, even with a skewed local clock.
+            self.cursor = cursor + int(bool(entries) and cursor == self.cursor)
         return dict(self.live), updates
 
 
@@ -287,6 +312,7 @@ class Cloud(QObject):
             return
         c = self.core
         card = dict(c.mesh.my_card(), status="offline" if leaving else c.my_status())
+        self.directory.background = bool(c.book and c.book.active is not c)
         envelopes, receipts = [], []
         if self.directory.mail:
             envelopes = [c.mail.env[i] for i in c.mail.own if i in c.mail.env]
@@ -307,6 +333,11 @@ class Cloud(QObject):
                 if data[0]["status"] == "offline":
                     return
                 peers, updates = directory.poll()
+                directory.last_sync = time.time()
+                directory.failures = 0
+                directory.overflow = overflow
+                quiet = not updates and not data[2]
+                directory.wait = min(45 if directory.background else 30, directory.wait + 5) if quiet else POLL
                 result = (peers, updates, overflow)
                 retry = 3
             except firebase.CloudError as exc:
@@ -317,10 +348,21 @@ class Cloud(QObject):
                 return
             self._result.emit(directory, result)
             if isinstance(result, str):
+                directory.failures += 1
                 directory.stopped.wait(retry)
                 retry = min(180, 2 * retry)
             else:
-                wake.wait(POLL)
+                remaining = HEARTBEAT - (time.time() - directory.published)
+                wake.wait(max(1, min(directory.wait, remaining)))
+
+    def diagnostics(self):
+        d = self.directory
+        if not d:
+            return ""
+        sync = time.strftime("%H:%M:%S", time.localtime(d.last_sync)) if d.last_sync else "ожидание"
+        return (f"Синхронизация {sync} · интервал до {d.wait} с · ошибок подряд {d.failures}\n"
+                f"Комната за сеанс · запросов {d.client.requests} · принято {d.client.received / 1024:.1f} КБ · "
+                f"отправлено {d.client.sent / 1024:.1f} КБ")
 
     def _expire(self):
         self._set_peers({u: p for u, p in self.peers.items() if time.time() - p["time"] <= LIFETIME})
@@ -341,6 +383,8 @@ class Cloud(QObject):
         peers, updates, overflow = result
         self._set_peers(peers)
         for uid, peer in peers.items():
+            if uid in c.s.get("blocked", []):
+                continue
             if uid not in c.mesh.peers_map:
                 c.mesh.dial(uid, peer["relay"], peer["addrs"])
         # Apply creations before changes, including when a different member renamed a channel.

@@ -216,6 +216,21 @@ class Sidebar(QWidget):
                 it.widget().deleteLater()
         self.items, self.voice_rows = {}, {}
         store = self.core.store
+        if self.core.direct:
+            from .widgets import button
+            self.list_lay.addWidget(button("Друзья и заявки", "secondary",
+                                           lambda: self.channel_selected.emit("friends")))
+        else:
+            self._channels(store)
+        self.list_lay.addWidget(self._category("ЛИЧНЫЕ СООБЩЕНИЯ", "dm"))
+        for uid, cid in self.core.dm_list():
+            member = self.core.member(uid)
+            self._add_item({"id": cid, "kind": "dm", "name": member["name"], "member": member})
+        self.list_lay.addStretch(1)
+        self.update_unread()
+        self.update_voice_panel()
+
+    def _channels(self, store):
         self.list_lay.addWidget(self._category("ТЕКСТОВЫЕ КАНАЛЫ", "text"))
         for ch in store.channel_list("text"):
             self._add_item(ch)
@@ -226,13 +241,6 @@ class Sidebar(QWidget):
                 row = VoiceMemberRow(self, uid)
                 self.voice_rows[uid] = row
                 self.list_lay.addWidget(row)
-        self.list_lay.addWidget(self._category("ЛИЧНЫЕ СООБЩЕНИЯ", "dm"))
-        for uid, cid in self.core.dm_list():
-            member = self.core.member(uid)
-            self._add_item({"id": cid, "kind": "dm", "name": member["name"], "member": member})
-        self.list_lay.addStretch(1)
-        self.update_unread()
-        self.update_voice_panel()
 
     def _add_item(self, ch):
         item = ChannelItem(ch)
@@ -275,6 +283,9 @@ class Sidebar(QWidget):
 
     # ── menus ───────────────────────────────────────────────────────
     def room_menu(self):
+        if self.core.direct:
+            self.win.open_channel("friends")
+            return
         from .dialogs import InviteDialog, JoinDialog
         m = QMenu(self)
         m.addAction(icons.icon("user", T.c["text"], 16), "Пригласить друга",
@@ -316,6 +327,8 @@ class Sidebar(QWidget):
     def member_menu(self, uid, pos):
         core = self.core
         m = QMenu(self)
+        from .profile import member_card
+        m.addAction("Профиль", lambda: member_card(self.win, core, uid))
         if uid != core.me:
             samples = core.mesh.history.get(uid)
             name = core.name_of(uid)
@@ -359,7 +372,23 @@ class Sidebar(QWidget):
             m.addAction("Включить звук" if muted else "Заглушить для себя", toggle_local)
             m.addSeparator()
             m.addAction(icons.icon("at", T.c["text"], 16), "Написать лично", lambda: self.win.open_dm(uid))
-            m.addAction("Убрать из друзей" if uid in core.s["friends"] else "Добавить в друзья",
+            if core.book:
+                book = core.book
+                if uid in core.online():
+                    m.addAction("Позвонить", lambda: core.call_peer(uid))
+                if book.accepted(uid):
+                    m.addAction("Открыть чат друзей", lambda: (book.activate(book.direct), self.win.open_dm(uid)))
+                    m.addAction("Убрать из друзей", lambda: book.decide(uid, "removed"))
+                elif uid in core.s["blocked"]:
+                    m.addAction("Разблокировать", lambda: book.decide(uid, "unblock"))
+                elif uid in core.s["contacts"]:
+                    m.addAction("К заявкам", lambda: (book.activate(book.direct), self.win.open_channel("friends")))
+                else:
+                    m.addAction("Добавить в друзья", lambda: (book.request(uid), self.win.toast("Заявка отправлена")))
+                if uid not in core.s["blocked"]:
+                    m.addAction("Заблокировать", lambda: book.decide(uid, "block"))
+            else:
+                m.addAction("Убрать из друзей" if uid in core.s["friends"] else "Добавить в друзья",
                         lambda: core.toggle_friend(uid))
         else:
             m.addAction("Настройки голоса", lambda: self.open_settings.emit("voice"))
@@ -419,7 +448,7 @@ class Sidebar(QWidget):
         self.voice_panel.setVisible(bool(cid))
         if not cid:
             return
-        ch = self.core.store.channel(cid) or {"name": ""}
+        ch = self.core.channel(cid) or {"name": ""}
         self.vp_channel.setText(f"{ch['name']} / {elide(self.core.room_name(), 18)}")
         streaming = self.core.sender.running
         c = T.c
@@ -514,9 +543,12 @@ class Sidebar(QWidget):
         self.me_avatar.status = self.core.my_status()
         self.me_avatar.update()
         self.me_name.setText(elide(s["name"] or "Без имени", 16))
-        peers = self.core.mesh.peers()
+        peers = self.core.online() - {self.core.me}
         status = self.core.my_status()
-        if status != "online":
+        details = self.core.status_lines(self.core.me)
+        if details:
+            self.me_sub.setText(elide(details[0], 16))
+        elif status != "online":
             self.me_sub.setText(STATUS_NAMES[status])
         else:
             self.me_sub.setText(f"На связи: {len(peers)}" if peers else "Вы пока одни")

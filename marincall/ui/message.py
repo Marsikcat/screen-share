@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QPlainT
                                QToolButton, QVBoxLayout, QWidget)
 
 from .. import video
+from ..config import AUTO_FILE, MAX_FILE
 from ..audio import files_label
 from . import icons, richtext
 from .theme import T, mix
@@ -241,6 +242,17 @@ class MessageWidget(QFrame):
             for card in store.embeds_of(msg["id"]):
                 if card["url"] in text:                  # an edit may have removed the link
                     self.col.addWidget(self._embed(card))
+        from .discussion import add_results, open_thread
+        from .widgets import button
+        result = store.poll_result(msg["id"])
+        if result:
+            add_results(self, result)
+        children = store.replies.get(msg["id"])
+        if children:
+            count = sum(mid not in store.deleted and store.msg_by_id[mid]["ch"] == msg["ch"] for mid in children)
+            if count:
+                thread = button(f"Обсуждение · {count} ↗", "link", lambda: open_thread(self.window(), self.core, msg))
+                self.col.addWidget(thread, 0, Qt.AlignLeft)
         reactions = store.reactions_of(msg["id"])
         if reactions:
             box = QWidget()
@@ -365,7 +377,7 @@ class MessageWidget(QFrame):
     def _attachment(self, meta):
         c = T.c
         path = self.core.file_path(meta["id"])
-        if not path:                # not here yet, or the cache was cleared: ask the room for it
+        if not path and 0 <= meta["size"] <= AUTO_FILE:
             self.core.request_file(meta["id"], prefer=self.msg["author"],
                                    only=self.core.dm_peer.get(self.msg["ch"]))
         if meta["type"].startswith("audio/") and path:
@@ -433,6 +445,37 @@ class MessageWidget(QFrame):
                 b = IconButton(icon_name, tip, 18, 30)
                 b.clicked.connect(lambda _=False, s=save: open_file(self.core, meta, s))
                 h.addWidget(b)
+        elif 0 <= meta["size"] <= MAX_FILE:
+            fid, total = meta["id"], meta["size"]
+            start = IconButton("download", "Скачать или продолжить загрузку", 18, 30)
+            h.addWidget(start)
+
+            def request():
+                self.core.wanted.pop(fid, None)
+                self.core.request_file(fid, prefer=self.msg["author"], only=self.core.dm_peer.get(self.msg["ch"]),
+                                       limit=total)
+                update()
+
+            def update():
+                dl = self.core.downloads.get(fid)
+                start.setVisible(not dl)
+                if dl and dl.get("verifying"):
+                    size.setText("Проверяем файл…")
+                elif dl and dl.get("speed"):
+                    rate = dl["speed"]
+                    size.setText(f"{100 * dl['got'] / max(1, total):.0f}% · {human_size(rate)}/с · "
+                                 f"ещё {max(1, int((total - dl['got']) / rate))} с")
+                elif dl or fid in self.core.wanted:
+                    size.setText(f"{human_size(total)} · ждём участника")
+                else:
+                    part = self.core.partial(fid)
+                    size.setText(human_size(total) + (" · продолжить" if part.exists() else " · скачать"))
+            start.clicked.connect(request)
+            tick = QTimer(card, interval=500, timeout=update)
+            tick.start()
+            update()
+        else:
+            size.setText("Превышен лимит 512 МБ")
         return card
 
     # ── editing ─────────────────────────────────────────────────────

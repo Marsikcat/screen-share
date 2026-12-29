@@ -389,7 +389,7 @@ def page_stream(view, v):
                       "Для AV1 зрителям нужна новая версия MarinCall. Системный звук исключает "
                       "голоса из чата. Приложения выбираются перед показом.", "hint", wrap=True))
     v.addWidget(switch_row("Подстраивать качество под сеть",
-                           "Снижать частоту кадров и битрейт для всех зрителей при перегрузке.",
+                           "Снижать качество только для зрителей с медленной связью. Дополнительные потоки увеличивают нагрузку на ПК.",
                            s["stream_adaptive"], lambda on: view._set("stream_adaptive", on)))
     v.addWidget(switch_row("Экономить ресурсы при неподвижной картинке",
                            "Реже кодировать кадры, пока изображение почти не меняется.",
@@ -430,7 +430,7 @@ def cloud_controls(view, v):
         s.set(key, value)
         if key == "firebase_enabled":
             mail.setVisible(value)
-        cloud.start()
+        view.core.book.refresh_cloud() if view.core.book else cloud.start()
 
     if cfg:
         v.addWidget(switch_row("Искать участников автоматически",
@@ -445,6 +445,11 @@ def cloud_controls(view, v):
         mail.setVisible(s["firebase_enabled"])
         v.addSpacing(8)
         v.addWidget(status)
+        stats = label(cloud.diagnostics(), "hint", wrap=True)
+        from PySide6.QtCore import QTimer
+        tick = QTimer(stats, interval=3000, timeout=lambda: stats.setText(cloud.diagnostics()))
+        tick.start()
+        v.addWidget(stats)
     else:
         v.addWidget(label("Чтобы включить поиск, подключите проект Firebase.", "muted", wrap=True))
 
@@ -471,7 +476,7 @@ def cloud_controls(view, v):
                 error.setText(str(exc))
                 return
             s.set("firebase", project)
-            cloud.start()
+            view.core.book.refresh_cloud() if view.core.book else cloud.start()
             dialog.accept()
         ok.clicked.connect(apply)
         if dialog.exec():
@@ -494,29 +499,38 @@ def page_network(view, v):
     v.addWidget(button("Графики соединения", "secondary", lambda: Diagnostics(core, view).exec()))
     v.addWidget(section("Комната"))
     closed = s.room_closed()
-    v.addWidget(label(f"«{core.room_name()}» – " + ("закрытая: войти можно только по приглашению."
+    if core.direct:
+        v.addWidget(label("Личные контакты работают через iroh. Для настройки комнаты выберите её слева.",
+                          "muted", wrap=True))
+    else:
+        v.addWidget(label(f"«{core.room_name()}» – " + ("закрытая: войти можно только по приглашению."
                       if closed else "открытая: в неё попадает каждый в вашей сети, кто введёт то же "
                       "название, а через интернет – по приглашению."), None, wrap=True))
     row = QHBoxLayout()
     row.setSpacing(8)
-    row.addWidget(button("Пригласить друга", None, lambda: InviteDialog(win, core).exec()))
+    if not core.direct:
+        row.addWidget(button("Пригласить друга", None, lambda: InviteDialog(win, core).exec()))
     row.addWidget(button("Присоединиться по коду", "secondary", lambda: JoinDialog(win, core).exec()))
 
     def new_closed():
         from .dialogs import ask_text
         name = ask_text(win, "Закрытая комната", "Название", placeholder="Например, Команда мечты",
                         ok="Создать", text="В неё можно попасть только по вашему приглашению. "
-                        "Приложение перезапустится.")
+                        "Остальные комнаты останутся на связи.")
         if name:
-            core.create_closed_room(name)
-            win.restart()
+            if core.book:
+                import secrets
+                core.book.enter(name, secrets.token_hex(16))
+            else:
+                core.create_closed_room(name)
+                win.restart()
     v.addSpacing(6)
     v.addLayout(row)
     v.addSpacing(6)
     v.addWidget(button("Создать закрытую комнату", "secondary", new_closed), 0, Qt.AlignLeft)
     cloud_controls(view, v)
     v.addWidget(section("Открытая комната по названию", "Для компании в одной локальной сети или Radmin VPN. "
-                        "После смены приложение перезапустится."))
+                        "Остальные комнаты останутся на связи."))
     room = QLineEdit(s["room"])
     room.setMaxLength(32)
     rrow = QHBoxLayout()
@@ -526,6 +540,9 @@ def page_network(view, v):
     def apply_room():
         name = " ".join(room.text().split())
         if name and (name != s["room"] or s["room_secret"]):
+            if core.book:
+                core.book.enter(name)
+                return
             s["room"], s["room_secret"] = name, ""
             s.save()
             win.restart()
