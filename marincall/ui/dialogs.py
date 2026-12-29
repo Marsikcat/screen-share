@@ -55,6 +55,64 @@ def ask_text(parent, title, caption, value="", placeholder="", ok="Сохран�
     return None
 
 
+class ChannelDialog(Dialog):
+    def __init__(self, parent, core, kind):
+        from PySide6.QtWidgets import QCheckBox, QScrollArea, QWidget
+        from .widgets import Switch
+        super().__init__(parent, "Создать текстовый канал" if kind == "text" else "Создать голосовой канал",
+                         width=460)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("новый-канал" if kind == "text" else "Новый канал")
+        self.name.setMaxLength(32)
+        self.v.addWidget(label("НАЗВАНИЕ КАНАЛА", "caption"))
+        self.v.addWidget(self.name)
+        self.lock = Switch(False)
+        row = QHBoxLayout()
+        row.addWidget(label("Приватный канал"), 1)
+        row.addWidget(self.lock)
+        self.v.addLayout(row)
+        self.note = label("Вы и владелец уже в списке. Состав выбирается при создании канала. "
+                          "Участникам комнаты видны название и список доступа.", "hint", wrap=True)
+        self.v.addWidget(self.note)
+        self.people = QScrollArea()
+        self.people.setWidgetResizable(True)
+        body = QWidget()
+        column = QVBoxLayout(body)
+        self.choices = {}
+        for m in core.members():
+            uid = m["uid"]
+            if uid in (core.me, core.access.owner):
+                continue
+            box = QCheckBox(f'{m["name"][:26]} · {uid[:8]}')
+            self.choices[uid] = box
+            column.addWidget(box)
+        self.people.setFixedHeight(max(62, min(184, 20 + 30 * len(self.choices))))
+        if not self.choices:
+            column.addWidget(label("Других участников пока нет", "hint"))
+        column.addStretch()
+        self.people.setWidget(body)
+        self.v.addWidget(self.people)
+        self.people.hide()
+        self.note.hide()
+        self.lock.toggled.connect(self.people.setVisible)
+        self.lock.toggled.connect(self.note.setVisible)
+        self.lock.toggled.connect(lambda _: self.adjustSize())
+        self.ok = self.buttons("Создать канал")
+        self.ok.setEnabled(False)
+        self.name.textChanged.connect(self.validate_input)
+        self.lock.toggled.connect(self.validate_input)
+        for box in self.choices.values():
+            box.toggled.connect(self.validate_input)
+
+    def members(self):
+        return [uid for uid, box in self.choices.items() if box.isChecked()] if self.lock.isChecked() else None
+
+    def validate_input(self):
+        count = len(self.members() or [])
+        self.ok.setEnabled(bool(self.name.text().strip()) and count <= 62)
+        self.ok.setText("Максимум 62 участника" if count > 62 else "Создать канал")
+
+
 def confirm(parent, title, text, ok="Удалить", kind="danger"):
     d = Dialog(parent, title, text)
     d.buttons(ok, kind)
@@ -287,6 +345,8 @@ class InviteDialog(Dialog):
         if core.s["network_mode"] != "internet":
             self.v.addWidget(label("Сейчас включён режим «только локальная сеть» – по коду смогут "
                                    "войти только из вашей сети.", "hint", wrap=True))
+        if core.access.managed:
+            self.v.addWidget(label("Для входа нужен MarinCall 3.12.0 или новее.", "hint", wrap=True))
         self.v.addWidget(label("Код открывает доступ к комнате – не публикуйте его в открытых чатах.",
                                "hint", wrap=True))
         ok = self.buttons("Скопировать полный код" if core.cloud.directory else "Скопировать и закрыть",

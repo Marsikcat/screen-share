@@ -6,6 +6,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QImageReader, QPainter, QPainte
 from PySide6.QtWidgets import (QAbstractButton, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
                                QLabel, QLayout, QPushButton, QSizePolicy, QToolButton, QWidget)
 
+from ..resources import avatars as _pictures
 from . import icons
 from .theme import T
 
@@ -57,7 +58,6 @@ def human_size(n):
         n /= 1024
 
 
-_pictures = {}                  # (path, pixels) -> QPixmap, square and scaled
 STATUS_COLORS = {"online": "#23a55a", "idle": "#f0b232", "dnd": "#f23f43"}
 STATUS_NAMES = {"online": "В сети", "idle": "Отошёл", "dnd": "Не беспокоить", "offline": "Не в сети"}
 
@@ -152,6 +152,11 @@ class Avatar(QWidget):
         self.update()
 
     def _animate_image(self):
+        from .. import resources
+        if resources.economy or resources.hidden:
+            if self._anim:
+                self._anim.setPaused(True)
+            return
         if not self._anim and self._image:
             from .profile import movie_for
             px = round(self._size * self.devicePixelRatioF())

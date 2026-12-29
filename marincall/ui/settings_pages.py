@@ -506,6 +506,15 @@ def page_network(view, v):
         v.addWidget(label(f"«{core.room_name()}» – " + ("закрытая: войти можно только по приглашению."
                       if closed else "открытая: в неё попадает каждый в вашей сети, кто введёт то же "
                       "название, а через интернет – по приглашению."), None, wrap=True))
+    if core.access.managed:
+        from ..permissions import ROLES
+        v.addWidget(label("Ваша роль · " + ROLES[core.access.role(core.me)] +
+                          ". Управление ролями доступно владельцу в меню участника. "
+                          "Для действий администраторов и модераторов владелец должен быть в сети.",
+                          "hint", wrap=True))
+    elif not core.direct:
+        v.addWidget(label("Чтобы использовать роли и приватные каналы, создайте новую закрытую комнату.",
+                          "hint", wrap=True))
     row = QHBoxLayout()
     row.setSpacing(8)
     if not core.direct:
@@ -519,8 +528,8 @@ def page_network(view, v):
                         "Остальные комнаты останутся на связи.")
         if name:
             if core.book:
-                import secrets
-                core.book.enter(name, secrets.token_hex(16))
+                from ..permissions import managed_secret
+                core.book.enter(name, managed_secret(core.me))
             else:
                 core.create_closed_room(name)
                 win.restart()
@@ -587,6 +596,8 @@ def page_network(view, v):
             if uid not in found and p.get("room") == room:
                 rows.append((uid, "signal", c["muted"], f"{p.get('name') or '?'}  ·  не в сети"))
         for uid, icon_name, color, text in rows:
+            if uid in core.access.banned:
+                continue
             item = QListWidgetItem(icons.icon(icon_name, color, 16), text)
             item.setData(Qt.UserRole, uid)
             peers.addItem(item)

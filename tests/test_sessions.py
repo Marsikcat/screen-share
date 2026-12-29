@@ -63,7 +63,8 @@ def test_route_and_friend_call(clients):
     app, a, b = clients
     alice, bob = a.base.uid, b.base.uid
     ar, br = a.active, b.active
-    secret = secrets.token_hex(16)
+    from marincall.permissions import managed_secret
+    secret = managed_secret(alice)
     a2, b2 = a.enter("Вторая", secret), b.enter("Вторая", secret)
 
     async def until(predicate):
@@ -99,6 +100,22 @@ def test_route_and_friend_call(clients):
             await until(lambda: all(c.store.visible_messages(GENERAL) for c in (br, b2)))
             assert [x["text"] for x in br.store.visible_messages(GENERAL)] == ["123"]
             assert [x["text"] for x in b2.store.visible_messages(GENERAL)] == ["456"]
+            a2.set_role(bob, "admin")
+            await until(lambda: b2.access.role(bob) == "admin")
+            b2.create_channel("text", "Проект", [alice])
+            await until(lambda: a2.private and b2.private)
+            private = next(iter(a2.private))
+            a2.send_message(private, "тайна")
+            await until(lambda: b2.store_for(private).visible_messages(private))
+            assert not b2.store.visible_messages(private)
+            b2.send_message(private, "принято")
+            await until(lambda: len(a2.store_for(private).visible_messages(private)) == 2)
+            a2.set_role(bob, "banned")
+            await until(lambda: bob not in a2.mesh.peers_map and bob in b2.access.banned)
+            assert bob in ar.mesh.peers_map and bob not in ar.access.banned
+            a2.set_role(bob, "member")
+            a2.mesh.dial(bob, addrs=roots[1].ep.bound_sockets())
+            await until(lambda: bob in a2.mesh.peers_map and bob not in b2.access.banned)
             a.request(b.personal_id())
             await until(lambda: alice in b.base["contacts"])
             assert b.base["contacts"][alice]["state"] == "incoming"
@@ -120,6 +137,15 @@ def test_route_and_friend_call(clients):
             await until(lambda: a.direct.voice.targets == [bob] and b.direct.voice.targets == [alice])
             assert a.direct.my_voice == b.direct.my_voice
             assert a.direct.public_state("f"*64)["voice"] is None
+            nonce = a.direct.call["id"]
+            a.direct.mesh.peers_map[bob].conn.close(0, b"test outage")
+            await until(lambda: a.direct.reconnecting and b.direct.reconnecting)
+            assert not a.direct.voice.targets and not b.direct.voice.targets
+            a.direct.receive_call(bob, {"action": "resumed", "id": "0"*32})
+            assert a.direct.reconnecting
+            a.direct.call_tick()
+            await until(lambda: a.direct.voice.targets == [bob] and b.direct.voice.targets == [alice])
+            assert a.direct.call["id"] == nonce and not a.direct.reconnecting
             b.direct.end_call()
             await until(lambda: not a.direct.call)
             assert not a.direct.voice.targets and not b.direct.my_voice
@@ -290,3 +316,164 @@ def test_large_file_over_old_limit(clients, tmp_path, monkeypatch):
     assert dst.file_path(fid).stat().st_size == meta["size"]
     assert fingerprint(dst.file_path(fid)) == fid
     assert not dst.partial(fid).exists()
+
+
+def managed_pair(clients):
+    from marincall.permissions import managed_secret
+    _, a, b = clients
+    secret = managed_secret(a.base.uid)
+    owner = a.enter("Дом", secret)
+    owner.set_room_name("Дом")
+    other = b.enter("Комната друга", secret)
+    other._on_received(owner.me, {"t": "ev", "e": list(owner.store.events.values())})
+    return owner, other
+
+
+def test_bound_owner_and_permissions(clients):
+    from marincall.permissions import managed_secret
+    from marincall.store import canonical
+    a, b = managed_pair(clients)
+    assert a.access.owner == b.access.owner == a.me
+    assert a.access.role(b.me) == "member"
+    assert b.store.create("role", target=b.me, role="admin") is None
+    fake = dict(id=b.me + ":1", a=b.me, s=1, ts=1, k="role", target=b.me, role="admin")
+    fake["sig"] = b._sign(b.store.scope + canonical(fake)).hex()
+    assert a.store.add(fake) is None
+    assert not a._command(b.me, "ch_new", {"kind": "text", "name": "нет"})
+    grant = a.set_role(b.me, "admin")
+    assert a.access.can_manage(b.me)
+    b._on_received(a.me, {"t": "ev", "e": [grant]})
+    assert b.access.can_manage(b.me)
+    assert a._command(b.me, "ch_new", {"kind": "voice", "name": "Общий"})
+    assert not a._command(b.me, "role", {"role": "banned", "target": a.me})
+    other = a.book.enter("Та же пара", managed_secret(a.me))
+    assert not other.store.add(grant)
+    assert a.store.add(grant) is None
+    newer = a.set_role(b.me, "moderator")
+    assert not a.access.can_manage(b.me)
+    assert not a.access.can_moderate(b.me, a.me)
+    assert a.access.can_moderate(b.me, "d"*64)
+    assert not a._command(b.me, "ch_del", {"target": GENERAL})
+    third = b.book.enter("архив", managed_secret(b.me))
+    assert not third.store.add(grant)
+    b._on_received(a.me, {"t": "ev", "e": [newer]})
+    assert Rooms(b.book.base).all[b.s.room_id()].access.role(b.me) == "moderator"
+
+
+def test_exclusion_and_reentry(clients):
+    a, b = managed_pair(clients)
+    hello = b.mesh.make_hello(a.me)
+    assert a.mesh._hello_ok(b.me, hello)
+    assert not a.mesh._hello_ok(b.me, dict(hello, managed=False))
+    b.send_message(GENERAL, "проверка")
+    msg = next(iter(b.store.msg_by_id))
+    a._on_received(b.me, {"t": "ev", "e": [b.store.events[msg]]})
+    a.delete_message(msg)
+    assert not a.store.visible_messages(GENERAL)
+    deny = a.set_role(b.me, "banned")
+    assert not a.mesh._hello_ok(b.me, hello)
+    assert not a._may_serve(b.me, "1"*32)
+    assert a.access.role(b.me) == "banned"
+    allow = a.set_role(b.me, "member")
+    assert a.mesh._hello_ok(b.me, hello)
+    b._on_received(a.me, {"t": "ev", "e": [deny]})
+    assert b.me in b.mesh.excluded
+    hello = a.mesh.make_hello(b.me)
+    assert b.mesh._hello_ok(a.me, hello) and hello["decision"] == allow
+    b.mesh.peers_map[a.me] = SimpleNamespace(hello=hello)
+    b._on_peer_up(a.me)
+    b._on_received(a.me, {"t": "ev", "e": [allow, deny]})
+    assert b.access.role(b.me) == "member"
+
+
+def test_selective_history_and_files(clients, monkeypatch):
+    a, b = managed_pair(clients)
+    stranger = "d"*64
+    event = a.create_channel("text", "Команда", members=[b.me])
+    cid = event["id"]
+    b._on_received(a.me, {"t": "ev", "e": [event]})
+    assert b.channel(cid) and a.store.accessible(cid, b.me)
+    assert not a.store.accessible(cid, stranger)
+    sent = []
+    monkeypatch.setattr(a.mesh, "send", lambda uid, obj: sent.append((uid, obj)) or True)
+    a.mesh.peers_map = {b.me: SimpleNamespace(hello={}), stranger: SimpleNamespace(hello={})}
+    a.send_message(cid, "секрет")
+    a.create_poll(cid, "кто?", ["один", "два"])
+    a.send_typing(cid)
+    fid = "a"*32
+    a._send_prepared(cid, "личный файл", [{"id": fid, "name": "a", "size": 0}], None)
+    assert a._may_serve(b.me, fid) and not a._may_serve(stranger, fid)
+    b._send_prepared(GENERAL, "другая ссылка", [{"id": fid, "name": "a", "size": 0}], None)
+    a._on_received(b.me, {"t": "ev", "e": b.store.missing_for(a.store.vector())})
+    assert not a._may_serve(stranger, fid)
+    assert not a.store.visible_messages(cid)
+    assert "секрет" not in repr(a.store.missing_for({}))
+    assert sent and all(u == b.me for u, obj in sent if obj["t"] != "ev")
+    messages = [obj for _, obj in sent if obj["t"] == "pe"]
+    sent.clear()
+    a._on_received(stranger, {"t": "pv", "ch": cid, "v": {}})
+    assert not sent
+    a._on_received(b.me, {"t": "pv", "ch": cid, "v": {}})
+    assert sent[0][1]["t"] == "pe"
+    b._on_received(a.me, sent[0][1])
+    assert len(b.store_for(cid).visible_messages(cid)) == 3
+    assert len(b.search("секрет")) == 1
+    mid = b.store_for(cid).visible_messages(cid)[0]["id"]
+    b.toggle_reaction(mid, "⭐")
+    assert b.store_for(cid).reactions_of(mid)["⭐"] == [b.me]
+    assert not b.store.add(messages[0]["e"][0])
+    assert Rooms(b.book.base).active.search("секрет")
+    hidden = a.create_channel("text", "Один", members=[])
+    b._on_received(a.me, {"t": "ev", "e": [hidden]})
+    assert not b.channel(hidden["id"]) and hidden["id"] not in b.private
+    second = a.create_channel("text", "Вторая группа", members=[stranger])
+    a._send_prepared(second["id"], "те же байты", [{"id": fid, "name": "a", "size": 0}], None)
+    assert a._may_serve(b.me, fid) and a._may_serve(stranger, fid)
+    assert a._private_sources(fid) == {stranger, b.me}
+    a.delete_channel(second["id"])
+    assert a._private_sources(fid) == {b.me} and not a._may_serve(stranger, fid)
+    voice = a.create_channel("voice", "Секрет", members=[b.me])["id"]
+    a.join_voice(voice)
+    a._set_state(stranger, {"voice": voice, "streaming": True})
+    a._set_state(b.me, {"voice": voice})
+    assert a.voice.targets == [b.me]
+    assert a.public_state(stranger)["voice"] is None and not a._hello_payload()["state"]
+    assert a.public_state(b.me)["voice"] == voice
+    a.leave_voice()
+
+
+def test_timeout_and_explicit_hangup(clients):
+    _, a, b = clients
+    c, peer = a.active, b.active.me
+    for explicit in (True, False):
+        nonce = secrets.token_hex(16)
+        c._ring(peer, nonce, "incoming")
+        c.accept_call()
+        c._on_peer_down(peer)
+        assert c.reconnecting and "Переподключение" in c.call_status()
+        c._set_state(peer, {"voice": "call:" + nonce})
+        assert not c.states[peer]["voice"]
+        if explicit:
+            c.end_call()
+        else:
+            c.call["until"] = 0
+            c.call_tick()
+        c.receive_call(peer, {"action": "resume", "id": nonce})
+        assert not c.call and not c.my_voice
+
+
+def test_image_budget():
+    from marincall.resources import ImageCache
+    cache = ImageCache(12)
+    px = SimpleNamespace(width=lambda: 1, height=lambda: 1, depth=lambda: 32)
+    for x in range(3):
+        cache[x] = px
+    assert cache.get(0) is px
+    cache[3] = px
+    assert cache.get(1) is None and cache.used == 12
+    cache.resize(4)
+    assert cache.get(3) is px and cache.used == 4
+    cache[3] = px
+    assert cache.used == 4
+    cache.clear()
+    assert cache.used == 0

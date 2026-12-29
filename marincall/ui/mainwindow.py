@@ -113,7 +113,9 @@ class MainWindow(QMainWindow):
             # it often lives in the tray for days: look again every 6 hours
             self._update_timer = QTimer(self, interval=6 * 3600 * 1000, timeout=self._check_updates)
             self._update_timer.start()
-        if not start_hidden:
+        if start_hidden:
+            self.update_previews()
+        else:
             self.show()
             theme.style_window(self)
 
@@ -122,7 +124,7 @@ class MainWindow(QMainWindow):
         self.return_call.setVisible(bool(voice and voice is not self.core))
         if voice and voice is not self.core:
             channel = voice.channel(voice.my_voice) or {}
-            self.return_call.setText(f"На связи · {voice.room_name()} / {channel.get('name', '')} · Вернуться")
+            self.return_call.setText(f"{voice.call_status()} · {voice.room_name()} / {channel.get('name', '')} · Вернуться")
 
     def _back_to_call(self):
         voice = self.book.talking()
@@ -134,6 +136,7 @@ class MainWindow(QMainWindow):
         return (self.book.talking() if self.book else None) or self.core
 
     def _listen(self, core):
+        core.background = core is not self.core or not self.isVisible()
         core.toast.connect(self.toast)
         core.notify.connect(self.on_notify)
 
@@ -292,6 +295,8 @@ class MainWindow(QMainWindow):
             texts = self.core.store.channel_list("text")
             if texts:
                 self.open_channel(texts[0]["id"])
+            elif self.core.me in self.core.access.banned and self.book:
+                self.book.activate(self.book.direct)
 
     # ── the mini player ─────────────────────────────────────────────
     def update_mini(self):
@@ -482,11 +487,20 @@ class MainWindow(QMainWindow):
     # ── channel dialogs ─────────────────────────────────────────────
     def create_channel_dialog(self, kind):
         title = "Создать текстовый канал" if kind == "text" else "Создать голосовой канал"
-        name = dialogs.ask_text(self, title, "Название канала",
-                                placeholder="новый-канал" if kind == "text" else "Новый канал",
-                                ok="Создать канал")
+        members = None
+        if self.core.access.managed:
+            if not self.core.access.can_manage(self.core.me):
+                return
+            dlg = dialogs.ChannelDialog(self, self.core, kind)
+            if not dlg.exec():
+                return
+            name, members = dlg.name.text(), dlg.members()
+        else:
+            name = dialogs.ask_text(self, title, "Название канала",
+                                    placeholder="новый-канал" if kind == "text" else "Новый канал",
+                                    ok="Создать канал")
         if name:
-            ev = self.core.create_channel(kind, name)
+            ev = self.core.create_channel(kind, name, members)
             if ev and kind == "text":
                 self.open_channel(ev["id"])
 
@@ -625,10 +639,28 @@ class MainWindow(QMainWindow):
         vv = self.voiceview
         shown = self.isVisible() and not self.isMinimized()
         focused = self.isActiveWindow() or (vv.full is not None and vv.full.isActiveWindow())
-        pause_own = not shown or (self.s.get("pause_preview_inactive", True) and not focused)
+        from .. import resources
+        game = self.s.get("game_mode", False)
+        quiet = not shown or game
+        if (game, not shown) != (resources.economy, resources.hidden):
+            from .widgets import Avatar
+            from . import media
+            resources.configure(game, not shown)
+            for avatar in self.findChildren(Avatar):
+                if avatar.isVisible():
+                    avatar._animate_image()
+            if media._gif_timer:
+                media._check_gifs()
+                media._gif_timer.setInterval(1500 if quiet else 400)
+        for timer in (self.sidebar._stream_timer, vv._stats_timer):
+            if timer.isActive() != shown:
+                timer.start() if shown else timer.stop()
+        for core in self.book.all.values() if self.book else [self.core]:
+            core.background = not shown or core is not self.core
+        pause_own = not shown or ((game or self.s.get("pause_preview_inactive", True)) and not focused)
         self.core.preview.paused = pause_own
         self.core.cameras.set_paused(self.core.me, pause_own)
-        vv.window_shown = shown
+        vv.window_shown = shown and (not game or focused)
         vv.update_target()
         vv.refresh_paused()
 

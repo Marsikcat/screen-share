@@ -65,6 +65,9 @@ class Transfers:
             return
         asked = self.wanted.setdefault(fid, set())
         peers = [u for u in list(self.mesh.peers_map) if u not in asked and (only is None or u == only)]
+        private = self._private_sources(fid)
+        if private is not None and not only:
+            peers = [u for u in peers if u in private]
         if prefer in peers:
             peers.remove(prefer)
             peers.insert(0, prefer)
@@ -80,21 +83,44 @@ class Transfers:
                                "start": time.monotonic(), "offset": off, "speed": 0}
         self.mesh.send(uid, {"t": "file_get", "id": fid, "off": off})
 
+    @staticmethod
+    def _references(st, fid, author=None):
+        for mid, msg in st.msg_by_id.items():
+            if mid in st.deleted or (author and msg["author"] != author):
+                continue
+            if any(f["id"] == fid for f in msg["files"]):
+                return True
+            if any(v[2]["image"] == fid for v in st.embeds.get(mid, {}).values()):
+                return True
+        return False
+
+    def _private_sources(self, fid):
+        # The same bytes can be shared in multiple channels with different audiences.
+        # A deleted channel no longer grants access, even if its log is still on disk.
+        matches = [cid for cid, st in self.private.items() if self._references(st, fid)]
+        if not matches or self._references(self.store, fid, author=self.me):
+            return None
+        return {uid for cid in matches for uid in self.channel_peers(cid)}
+
     def _may_serve(self, uid, fid):
+        if uid in self.access.banned or self.me in self.access.banned:
+            return False
+        # A reference written by another peer cannot grant them access to a
+        # cached private attachment. Only our own explicit re-share can do that.
+        private = [cid for cid, st in self.private.items() if self._references(st, fid)]
+        if any(self.store.accessible(cid, uid) for cid in private):
+            return True
+        if private:
+            return (fid in (self.s.get("avatar"), self.s.get("banner"))
+                    or self._references(self.store, fid, author=self.me)
+                    or uid in self.dms and self._references(self.dms[uid], fid, author=self.me))
         # A hash from an unrelated room is not permission to read the shared cache.
         if fid in (self.s.get("avatar"), self.s.get("banner")):
             return True
         if not self.direct and (fid in self.mail.blob_ids() or fid in self.store.sound_files()
                                 or any(a[2] == fid for a in (*self.store.avatars.values(), *self.store.banners.values()))):
             return True
-        for st in (self.store, self.dms.get(uid)):
-            if st is None:
-                continue
-            if any(f["id"] == fid for m in st.msg_by_id.values() if m["id"] not in st.deleted for f in m["files"]):
-                return True
-            if any(v[2]["image"] == fid for per in st.embeds.values() for v in per.values()):
-                return True
-        return False
+        return any(st is not None and self._references(st, fid) for st in (self.store, self.dms.get(uid)))
 
     def _serve_file(self, uid, fid, offset=0):
         path = self.file_path(fid) if re.fullmatch(r"[0-9a-f]{32}", fid) else None

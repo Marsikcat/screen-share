@@ -4,7 +4,49 @@ import re
 import time
 
 
+RESUME_WINDOW = 45
+
+
 class Calls:
+    @property
+    def reconnecting(self):
+        return bool(self.call and "until" in self.call)
+
+    def call_status(self):
+        if self.reconnecting:
+            left = max(0, int(self.call["until"] - time.monotonic() + 0.99))
+            return f"Переподключение · {left} с"
+        return "На связи"
+
+    def call_disconnected(self, uid):
+        if not self.call or self.call["uid"] != uid:
+            return
+        if not self.in_call_with(uid):
+            self.end_call(False)
+        elif not self.reconnecting:
+            self.call.update(until=time.monotonic() + RESUME_WINDOW, next=0)
+            self.voice.set_peers([])
+            self._connection_changed()
+
+    def _connection_changed(self):
+        self.voice_changed.emit()
+        if self.book:
+            self.book.audio_changed.emit()
+
+    def _resume_tick(self):
+        now = time.monotonic()
+        uid = self.call["uid"]
+        if now >= self.call["until"] or (self.direct and not self.book.accepted(uid)):
+            self.end_call()
+            self.toast.emit("Не удалось восстановить звонок", "info")
+        elif now >= self.call["next"]:
+            self.call["next"] = now + 3
+            if uid in self.mesh.peers_map:
+                self._signal_call("resume")
+            else:
+                hints = (self.s["known_peers"] or {}).get(uid, {})
+                self.mesh.dial(uid, hints.get("relay"), hints.get("addrs") or [])
+
     def call_peer(self, uid):
         if uid not in self.mesh.peers_map or uid in self.s.get("blocked", []):
             self.toast.emit("Собеседник сейчас не в сети", "info")
@@ -32,6 +74,21 @@ class Calls:
         nonce = msg.get("id")
         action = msg.get("action")
         if not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce):
+            return
+        if action in ("resume", "resumed"):
+            if not self.in_call_with(uid) or self.call["id"] != nonce:
+                if action == "resume":
+                    self.mesh.send(uid, {"t": "call", "id": nonce, "action": "end"})
+                return
+            if self.reconnecting and time.monotonic() >= self.call["until"]:
+                self.end_call()
+                return
+            if action == "resume":
+                self._signal_call("resumed")
+            if self.reconnecting or action == "resume":
+                self.call.pop("until", None)
+                self._broadcast_state()
+                self._connection_changed()
             return
         if action == "invite":
             now = time.monotonic()
@@ -75,7 +132,9 @@ class Calls:
         self.channels_changed.emit()
 
     def call_tick(self):
-        if self.call and self.call["phase"] != "active":
+        if self.reconnecting:
+            self._resume_tick()
+        elif self.call and self.call["phase"] != "active":
             now = time.monotonic()
             if now - self.call["since"] >= 40:
                 self.end_call()
@@ -90,6 +149,7 @@ class Calls:
 
     def public_state(self, uid):
         state = self._my_state()
-        if self.my_voice and self.my_voice.startswith("call:") and not self.in_call_with(uid):
+        if (self.my_voice and self.my_voice.startswith("call:") and (self.reconnecting or not self.in_call_with(uid))
+                or self._private_voice() and not self.store.accessible(self.my_voice, uid)):
             state.update(voice=None, speaking=False, camera=False, streaming=False)
         return state

@@ -63,6 +63,8 @@ class Party(QObject):
                 return msg, meta
 
     def _send(self, uid, op, **data):
+        if self.cid in getattr(self.core, "private", {}) and not self.core.store.accessible(self.cid, uid):
+            return
         if self.cid.startswith("dm:") and self.core.dm_peer.get(self.cid) != uid:
             return
         self.core.mesh.send(uid, dict(t="party", op=op, sid=self.sid, ch=self.cid, **data))
@@ -159,6 +161,8 @@ class Party(QObject):
             return
         channel = self.core.channel(cid)
         if not channel or channel["kind"] not in ("text", "dm"):
+            return
+        if cid in getattr(self.core, "private", {}) and not self.core.store.accessible(cid, uid):
             return
         if cid.startswith("dm:") and self.core.dm_peer.get(cid) != uid:
             return

@@ -21,6 +21,9 @@ class ChannelItem(QFrame):
     def __init__(self, ch):
         super().__init__()
         self.cid, self.kind = ch["id"], ch["kind"]
+        self.locked = bool(ch.get("members"))
+        if self.locked:
+            self.setToolTip("Приватный канал · доступ по списку")
         self.selected = self.unread = False
         self.mentions = 0
         self._hover = False
@@ -64,7 +67,7 @@ class ChannelItem(QFrame):
         self.setStyleSheet(f"ChannelItem {{ background: {bg}; border-radius: 9px; border-left: 3px solid {edge}; }}")
         self.name.setStyleSheet(f"color: {fg}; font-weight: {600 if bright else 500};")
         if self.kind != "dm":
-            self.icon.setPixmap(icons.pixmap("hash" if self.kind == "text" else "volume",
+            self.icon.setPixmap(icons.pixmap("lock" if self.locked else "hash" if self.kind == "text" else "volume",
                                              c["muted"] if not self.selected else c["text"], 20))
         self.badge.setText(str(self.mentions))
         self.badge.setVisible(self.mentions > 0)
@@ -205,6 +208,7 @@ class Sidebar(QWidget):
         add.clicked.connect(self.win.start_dm_dialog if kind == "dm"
                             else lambda: self.win.create_channel_dialog(kind))
         h.addWidget(cap, 1)
+        add.setVisible(kind == "dm" or self.core.access.can_manage(self.core.me))
         h.addWidget(add)
         return w
 
@@ -293,12 +297,23 @@ class Sidebar(QWidget):
         m.addAction(icons.icon("logout", T.c["text"], 16), "Присоединиться по коду",
                     lambda: JoinDialog(self.win, self.core).exec())
         m.addSeparator()
-        m.addAction(icons.icon("hash", T.c["text"], 16), "Создать текстовый канал",
-                    lambda: self.win.create_channel_dialog("text"))
-        m.addAction(icons.icon("volume", T.c["text"], 16), "Создать голосовой канал",
-                    lambda: self.win.create_channel_dialog("voice"))
-        m.addSeparator()
-        m.addAction(icons.icon("edit", T.c["text"], 16), "Переименовать комнату", self.win.rename_room_dialog)
+        core = self.core
+        if core.access.can_manage(core.me):
+            m.addAction(icons.icon("hash", T.c["text"], 16), "Создать текстовый канал",
+                        lambda: self.win.create_channel_dialog("text"))
+            m.addAction(icons.icon("volume", T.c["text"], 16), "Создать голосовой канал",
+                        lambda: self.win.create_channel_dialog("voice"))
+            m.addSeparator()
+        if not core.access.managed or core.access.is_owner(core.me):
+            m.addAction(icons.icon("edit", T.c["text"], 16), "Переименовать комнату", self.win.rename_room_dialog)
+        if core.access.managed:
+            from ..permissions import ROLES
+            m.addAction(f"Ваша роль · {ROLES[core.access.role(core.me)]}").setEnabled(False)
+            if core.access.is_owner(core.me) and core.access.banned:
+                restore = m.addMenu("Вернуть доступ")
+                for uid in sorted(core.access.banned):
+                    restore.addAction(f"{core.name_of(uid)} · {uid[:8]}",
+                                      lambda checked=False, u=uid: core.set_role(u, "member"))
         m.addAction(icons.icon("globe", T.c["text"], 16), "Сеть и участники",
                     lambda: self.open_settings.emit("network"))
         m.exec(self.header.mapToGlobal(QPoint(8, self.header.height())))
@@ -319,6 +334,14 @@ class Sidebar(QWidget):
                 m.addAction("Отключиться", self.core.leave_voice)
             else:
                 m.addAction("Присоединиться", lambda: self._clicked(cid))
+        if ch.get("members"):
+            people = m.addMenu("Есть доступ")
+            for uid in ch["members"]:
+                if uid not in self.core.access.banned:
+                    people.addAction(f"{self.core.name_of(uid)} · {uid[:8]}").setEnabled(False)
+        if not self.core.access.can_manage(self.core.me):
+            m.exec(pos)
+            return
         m.addSeparator()
         m.addAction("Переименовать канал", lambda: self.win.rename_channel_dialog(cid))
         m.addAction("Удалить канал", lambda: self.win.delete_channel_dialog(cid))
@@ -330,6 +353,24 @@ class Sidebar(QWidget):
         from .profile import member_card
         m.addAction("Профиль", lambda: member_card(self.win, core, uid))
         if uid != core.me:
+            if core.access.can_moderate(core.me, uid):
+                from ..permissions import ROLES
+                from .dialogs import confirm
+                if core.access.is_owner(core.me):
+                    roles = m.addMenu("Роль в комнате")
+                    for role in ("admin", "moderator", "member"):
+                        action = roles.addAction(ROLES[role])
+                        action.setCheckable(True)
+                        action.setChecked(core.access.role(uid) == role)
+                        action.triggered.connect(lambda checked=False, r=role: core.set_role(uid, r))
+
+                def kick():
+                    if confirm(self.win, "Исключить участника",
+                               f"{core.name_of(uid)} потеряет доступ к этой комнате. "
+                               "Копии уже полученных сообщений останутся на его устройстве.", "Исключить"):
+                        core.set_role(uid, "banned")
+                m.addAction("Исключить из комнаты", kick)
+                m.addSeparator()
             samples = core.mesh.history.get(uid)
             name = core.name_of(uid)
             delay = samples[-1]["rtt"] if samples else None
@@ -449,6 +490,7 @@ class Sidebar(QWidget):
         if not cid:
             return
         ch = self.core.channel(cid) or {"name": ""}
+        self.vp_status.setText(self.core.call_status())
         self.vp_channel.setText(f"{ch['name']} / {elide(self.core.room_name(), 18)}")
         streaming = self.core.sender.running
         c = T.c
@@ -471,7 +513,7 @@ class Sidebar(QWidget):
         if self.core.my_voice:
             delays = [h[-1]["rtt"] for uid, h in self.core.mesh.history.items()
                       if h and uid in self.core.voice.allowed and h[-1]["rtt"] is not None]
-            self.vp_status.setText(f"На связи · {max(delays):.0f} мс" if delays else "На связи")
+            self.vp_status.setText(f"На связи · {max(delays):.0f} мс" if delays and not self.core.reconnecting else self.core.call_status())
         if not self.core.sender.running:
             return
         who = self.core.watcher_names(2)

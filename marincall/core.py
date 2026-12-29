@@ -4,7 +4,6 @@ import base64
 import hashlib
 import json
 import re
-import secrets
 import shutil
 import tempfile
 import threading
@@ -30,9 +29,11 @@ TYPING_TTL = 6.0
 
 
 from .calls import Calls
+from .channels import Channels
+from .permissions import Permissions, managed_secret
 
 
-class Core(QObject, Calls, Transfers):
+class Core(QObject, Calls, Transfers, Channels):
     _checked = Signal(str, object, bool)
     _prepared = Signal(str, str, object, object)
     channels_changed = Signal()
@@ -66,7 +67,11 @@ class Core(QObject, Calls, Transfers):
         FILES_DIR.mkdir(parents=True, exist_ok=True)
         key = iroh.SecretKey.from_bytes(bytes.fromhex(settings["secret_key"]))
         self._sign = lambda data: key.sign(data).to_bytes()
-        self.store = Store(settings.room_dir(), self.me, self._sign, self._verify)
+        self.access = Permissions(settings)
+        self.store = Store(settings.room_dir(), self.me, self._sign, self._verify, self.access)
+        self.private, self._commands = {}, {}
+        for ch in self.store.channel_list("text"):
+            self._open_private(ch)
         # direct messages: one small log per conversation, synced only between those two
         self.dms = {}               # other uid -> Store
         self.dm_peer = {}           # "dm:…" channel id -> other uid
@@ -86,8 +91,15 @@ class Core(QObject, Calls, Transfers):
         self._private_files = {}    # file id -> the only peer to ask (direct messages)
         self._auto_idle = False     # away from the keyboard (the chosen status stays «В сети»)
         self._idle_check = 0
+        self.background = False
 
         self.mesh = Mesh(settings, self._hello_payload)
+        self.mesh.managed = self.access.managed
+        if self.access.is_owner(self.me):
+            self.mesh.role_event = self._role_event
+        if self.me in self.access.banned:
+            self.mesh.reinstate_from = self.access.owner
+        self.mesh.excluded = self.access.banned
         self.mesh.peer_up.connect(self._on_peer_up)
         self.mesh.peer_down.connect(self._on_peer_down)
         self.mesh.received.connect(self._on_received)
@@ -205,8 +217,11 @@ class Core(QObject, Calls, Transfers):
         except Exception:
             return False
 
+    def _private_voice(self):
+        return bool(self.store.channels.get(self.my_voice, {}).get("members"))
+
     def _hello_payload(self):
-        state = {} if self.direct or self.call else self._my_state()
+        state = {} if self.direct or self.call or self._private_voice() else self._my_state()
         return {"name": self.s["name"], "color": self.s["color"], "version": VERSION,
                 "state": state}
 
@@ -307,7 +322,7 @@ class Core(QObject, Calls, Transfers):
     def members(self):
         # 2.x archive authors (short ids) show up in old messages, not in the member list
         uids = {u for u in self.store.profiles if UID_RE.match(u)} | self.online() | self.cloud.peers.keys()
-        return sorted((self.member(u) for u in uids), key=lambda m: m["name"].lower())
+        return sorted((self.member(u) for u in uids - self.access.banned), key=lambda m: m["name"].lower())
 
     def toggle_friend(self, uid):
         friends = set(self.s["friends"])
@@ -370,12 +385,12 @@ class Core(QObject, Calls, Transfers):
         if cid and cid.startswith("dm:"):
             uid = self.dm_peer.get(cid)
             return self.dms.get(uid) if uid else self.store
-        return self.store
+        return self.private.get(cid, self.store)
 
     def store_of_msg(self, mid):
         if mid in self.store.msg_by_id:
             return self.store
-        return next((st for st in self.dms.values() if mid in st.msg_by_id), self.store)
+        return next((st for st in (*self.private.values(), *self.dms.values()) if mid in st.msg_by_id), self.store)
 
     def channel(self, cid):
         """A text/voice channel of the room, or a conversation: {id, kind, name, topic}."""
@@ -649,7 +664,7 @@ class Core(QObject, Calls, Transfers):
     # ── search & pins ───────────────────────────────────────────────
     def search(self, query, cid=None, limit=200):
         """[(channel id, message)] newest first — the room's channels and our conversations."""
-        stores = [self.store_for(cid)] if cid else [self.store, *self.dms.values()]
+        stores = [self.store_for(cid)] if cid else [self.store, *self.private.values(), *self.dms.values()]
         found = [m for st in stores for m in st.search(query, cid, limit)]
         found = [m for m in found if self.channel(m["ch"])]          # not in deleted channels
         found.sort(key=Store.sort_key, reverse=True)
@@ -697,7 +712,7 @@ class Core(QObject, Calls, Transfers):
 
     def create_closed_room(self, name):
         """A fresh room with a random secret: only people you invite can join. Needs a restart."""
-        self.s["room"], self.s["room_secret"] = name, secrets.token_hex(16)
+        self.s["room"], self.s["room_secret"] = name, managed_secret(self.me)
         self.s.save()
 
     def join_invite(self, code):
@@ -731,10 +746,28 @@ class Core(QObject, Calls, Transfers):
         return restart
 
     def set_room_name(self, name):
-        self._publish("room", name=name)
+        if not self.access.managed or self.access.is_owner(self.me):
+            self._publish("room", name=name)
 
     # ── mesh events ─────────────────────────────────────────────────
+    def _role_event(self, uid):
+        grant = self.access.grants.get(uid)
+        return self.store.events.get(f"{self.me}:{grant[0]}") if grant else None
+
     def _on_peer_up(self, uid):
+        if self.access.managed:
+            decision = self.mesh.hello(uid).get("decision")
+            if isinstance(decision, dict) and decision.get("k") == "role" and decision.get("target") == self.me:
+                if self.store.add(decision):
+                    self._roles_changed()
+            if uid in self.access.banned or self.me in self.access.banned:
+                peer = self.mesh.peers_map.get(uid)
+                if peer:
+                    peer.conn.close(0, b"room access revoked")
+                return
+        if self.in_call_with(uid) and self.reconnecting:
+            self.call["next"] = 0
+            self._resume_tick()
         if self.direct:
             self.book.contact_up(uid)
             self.members_changed.emit()
@@ -746,6 +779,10 @@ class Core(QObject, Calls, Transfers):
             addr = hello.get("addr") or {}
             self.book.direct.mesh.dial(uid, addr.get("relay"), addr.get("addrs", []))
         self.mesh.send(uid, {"t": "vv", "v": self.store.vector()})
+        for cid in self.private:
+            self._private_sync(uid, cid)
+        if self._private_voice():
+            self.mesh.send(uid, {"t": "state", "state": self.public_state(uid)})
         # peer exchange: whoever joins through one of us learns about everyone else
         known = self.s["known_peers"] or {}
         self.mesh.send(uid, {"t": "pex", "peers": {u: known[u] for u in list(self.mesh.peers_map)
@@ -760,8 +797,7 @@ class Core(QObject, Calls, Transfers):
         self.members_changed.emit()
 
     def _on_peer_down(self, uid):
-        if self.call and self.call['uid'] == uid:
-            self.end_call(False)
+        self.call_disconnected(uid)
         self._set_state(uid, None)
         for fid, dl in list(self.downloads.items()):
             if dl.get("from") == uid and not dl.get("verifying"):                # it was coming from them: ask someone else
@@ -786,11 +822,16 @@ class Core(QObject, Calls, Transfers):
                 return
             if not isinstance(state.get("voice"), str):
                 state = dict(state, voice=None)
-            if str(state.get("voice", "")).startswith("call:") and not (self.call and self.call["uid"] == uid
+            if str(state.get("voice", "")).startswith("call:") and not (self.in_call_with(uid) and not self.reconnecting
                     and state["voice"] == "call:" + self.call["id"]):
                 state = dict(state, voice=None, streaming=False, camera=False)
+            voice = state.get("voice")
+            if voice and not voice.startswith("call:") and self.access.managed and (
+                    not self.store.accessible(voice, uid) or not self.store.accessible(voice, self.me)
+                    or self.store.channels[voice]["kind"] != "voice"):
+                state = dict(state, voice=None, streaming=False, camera=False, speaking=False)
             self.states[uid] = state
-        if self.my_voice:
+        if self.my_voice and not self.reconnecting:
             was_here = old.get("voice") == self.my_voice
             is_here = state.get("voice") == self.my_voice
             if is_here and not was_here:
@@ -813,7 +854,7 @@ class Core(QObject, Calls, Transfers):
 
     def _on_received(self, uid, msg):
         t = msg.get("t")
-        if uid in self.s.get("blocked", []):
+        if uid in self.s.get("blocked", []) or uid in self.access.banned or self.me in self.access.banned:
             return
         if self.direct:
             if t == "friend":
@@ -822,7 +863,17 @@ class Core(QObject, Calls, Transfers):
             if not self.book.accepted(uid) or t not in ("dm_ev", "dm_vv", "dm_read", "file", "file_get",
                     "file_missing", "state", "typing", "call", "watch", "tier", "cam", "sb", "spk", "addr", "party"):
                 return
-        if t == "call":
+        if t == "manage" and self.access.managed:
+            now = time.monotonic()
+            if now - self._commands.get(uid, -1) >= 0.15:
+                self._commands[uid] = now
+                self._command(uid, msg.get("op"), msg.get("data"))
+        elif t == "voice_query" and self.access.managed and self.my_voice == msg.get("ch"):
+            if self.my_voice and self.store.accessible(self.my_voice, uid):
+                self.mesh.send(uid, {"t": "state", "state": self.public_state(uid)})
+        elif t in ("pv", "pe") and self.access.managed:
+            self._private_receive(uid, msg)
+        elif t == "call":
             self.receive_call(uid, msg)
         elif t == "party":
             self.party.receive(uid, msg)
@@ -876,6 +927,8 @@ class Core(QObject, Calls, Transfers):
             self.speaking_changed.emit(uid, st["speaking"])
         elif t == "typing":
             cid = str(msg.get("ch", ""))
+            if not cid.startswith("dm:") and self.access.managed and not self.store.accessible(cid, uid):
+                return
             if cid.startswith("dm:") and self.dm_peer.get(cid) != uid:
                 return                   # only the other person writes in our conversation
             self.typing.setdefault(cid, {})[uid] = time.monotonic() + TYPING_TTL
@@ -934,11 +987,17 @@ class Core(QObject, Calls, Transfers):
     # ── events → UI ─────────────────────────────────────────────────
     def _publish(self, event_kind, store=None, **payload):
         store = store or self.store
+        if self.me in self.access.banned or (store.private and not self.store.channel(store.private["id"])):
+            return
         ev = store.create(event_kind, **payload)
         if ev:
             if store is self.store:
                 if not self.direct:
                     self.mesh.broadcast({"t": "ev", "e": [ev]})
+            elif store.private:
+                cid = store.private["id"]
+                for uid in self.channel_peers(cid):
+                    self.mesh.send(uid, {"t": "pe", "ch": cid, "e": [ev]})
             else:                      # a conversation: to that one person, never gossiped
                 peer = next(u for u, st in self.dms.items() if st is store)
                 if self.direct and not self.book.accepted(peer):
@@ -972,16 +1031,28 @@ class Core(QObject, Calls, Transfers):
             m = store.msg_by_id.get(ev["target"])
             if m:
                 self.message_changed.emit(m["ch"], m["id"])
-        elif k == "del":
+        elif k in ("del", "remove"):
             m = store.msg_by_id.get(ev["target"])
-            if m:
+            if m and m["id"] in store.deleted:
                 self.message_removed.emit(m["ch"], m["id"])
                 if m.get("reply"):
                     self.message_changed.emit(m["ch"], m["reply"])
         elif k in ("ch_new", "ch_ren", "ch_del"):
+            if k == "ch_new" and ev.get("members"):
+                self._open_private(store.channel(ev["id"]))
+                if store.channel(ev["id"]):
+                    for uid in self.channel_peers(ev["id"]):
+                        if ev["kind"] == "voice":
+                            self.mesh.send(uid, {"t": "voice_query", "ch": ev["id"]})
+                        else:
+                            self._private_sync(uid, ev["id"])
+                if self.my_voice == ev["id"]:
+                    self._broadcast_state()
             if k == "ch_del" and ev["target"] == self.my_voice:
                 self.leave_voice()
             self.channels_changed.emit()
+        elif k == "role":
+            self._roles_changed()
         elif k == "profile":
             self.members_changed.emit()
         elif k == "room":
@@ -1096,16 +1167,16 @@ class Core(QObject, Calls, Transfers):
         if not 2 <= len(options) <= 10 or any(not s or len(s) > 80 for s in options) or len(
                 {s.casefold() for s in options}) != len(options):
             return False
-        msg = self._publish("msg", ch=cid, text="📊 " + question.strip()[:200])
+        msg = self._publish("msg", store=self.store_for(cid), ch=cid, text="📊 " + question.strip()[:200])
         if msg:
-            self._publish("poll_new", target=msg["id"], options=options)
+            self._publish("poll_new", store=self.store_for(cid), target=msg["id"], options=options)
             self.mark_read(cid)
         return bool(msg)
 
     def vote(self, mid, index):
-        result = self.store.poll_result(mid)
+        result = self.store_of_msg(mid).poll_result(mid)
         if result and 0 <= index < len(result[0]):
-            self._publish("vote", target=mid, index=-1 if result[2] == index else index)
+            self._publish("vote", store=self.store_of_msg(mid), target=mid, index=-1 if result[2] == index else index)
 
     def edit_message(self, mid, text):
         if author_of(mid) == self.me:
@@ -1182,6 +1253,8 @@ class Core(QObject, Calls, Transfers):
                 pcm = audio.decode(path, audio.SOUND_SECONDS)
             except Exception:
                 return None, label
+            if len(self._sb_pcm) >= 12:
+                self._sb_pcm.pop(next(iter(self._sb_pcm)))
             self._sb_pcm[x["file"]] = pcm
         return pcm, label
 
@@ -1262,6 +1335,8 @@ class Core(QObject, Calls, Transfers):
     def delete_message(self, mid):
         if author_of(mid) == self.me:
             self._publish("del", store=self.store_of_msg(mid), target=mid)
+        elif self.access.managed:
+            self._manage("remove", target=mid)
 
     def toggle_reaction(self, mid, emoji):
         st = self.store_of_msg(mid)
@@ -1276,7 +1351,8 @@ class Core(QObject, Calls, Transfers):
             if peer:                       # who writes to whom stays between the two of them
                 self.mesh.send(peer, {"t": "typing", "ch": cid})
             else:
-                self.mesh.broadcast({"t": "typing", "ch": cid})
+                for uid in self.channel_peers(cid):
+                    self.mesh.send(uid, {"t": "typing", "ch": cid})
 
     def typers(self, cid):
         now = time.monotonic()
@@ -1302,9 +1378,12 @@ class Core(QObject, Calls, Transfers):
                 self.members_changed.emit()
         if self._idle_check == 0 and self.downloads:
             self._check_downloads()
-        self.party.tick()
-        self.mesh.sample()
-        self._heal_streams()
+        if self.party.host or self.party.offers:
+            self.party.tick()
+        if self.my_voice or self._idle_check == 0 or not (self.background or self.s.get("game_mode")):
+            self.mesh.sample()
+        if self.my_voice:
+            self._heal_streams()
         self._mail_clock += 1
         if self._mail_clock >= 3600:
             self._mail_clock = 0
@@ -1318,20 +1397,21 @@ class Core(QObject, Calls, Transfers):
                 self.typing_changed.emit(cid)
 
     # ── channels ────────────────────────────────────────────────────
-    def create_channel(self, kind, name):
+    def create_channel(self, kind, name, members=None):
         name = text_channel_name(name) if kind == "text" else " ".join(name.split())[:32]
         if name:
-            return self._publish("ch_new", kind=kind, name=name)
+            kwargs = {"members": list(members)} if members is not None else {}
+            return self._manage("ch_new", kind=kind, name=name, **kwargs)
 
     def rename_channel(self, cid, name, topic=None):
         ch = self.store.channel(cid)
         if ch:
-            self._publish("ch_ren", target=cid, name=name or ch["name"],
+            self._manage("ch_ren", target=cid, name=name or ch["name"],
                           topic=ch["topic"] if topic is None else topic)
 
     def delete_channel(self, cid):
         if self.store.channel(cid):
-            self._publish("ch_del", target=cid)
+            self._manage("ch_del", target=cid)
 
     # ── voice ───────────────────────────────────────────────────────
     def voice_members(self, cid):
@@ -1341,6 +1421,8 @@ class Core(QObject, Calls, Transfers):
         return sorted(uids, key=lambda u: self.name_of(u).lower())
 
     def join_voice(self, cid):
+        if self.access.managed and (not self.channel(cid) or self.channel(cid)["kind"] != "voice"):
+            return
         if self.direct and not (self.call and self.call["phase"] == "active" and cid == "call:" + self.call["id"]):
             return
         if self.book:
@@ -1473,7 +1555,7 @@ class Core(QObject, Calls, Transfers):
         self._broadcast_state()
 
     def _on_local_speaking(self, on):
-        if self.direct or self.call:
+        if self.direct or self.call or self._private_voice():
             for uid in self.voice.targets:
                 self.mesh.send(uid, {"t": "spk", "on": on})
         else:
@@ -1633,7 +1715,7 @@ class Core(QObject, Calls, Transfers):
     def _room_files(self):
         keep = {self.s.get("avatar") or "", self.s.get("banner") or ""}
         keep.update(dl["path"].name for dl in list(self.downloads.values()))
-        for st in (self.store, *list(self.dms.values())):      # may run off the UI thread
+        for st in (self.store, *list(self.private.values()), *list(self.dms.values())):      # may run off the UI thread
             keep.update(v[2] for v in list(st.avatars.values()))
             keep.update(v[2] for v in list(st.banners.values()))
             keep.update(getattr(st, "sound_files", lambda: ())())

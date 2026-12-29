@@ -146,6 +146,35 @@ def check_layout(style):
             frame._back_to_call()
             a.end_call()
             assert not a.my_voice
+        from marincall.permissions import managed_secret
+        from marincall.ui.dialogs import ChannelDialog
+        from marincall import resources
+        managed = book.enter("Для друзей", managed_secret(a.me))
+        managed.set_room_name("Для друзей")
+        dlg = ChannelDialog(frame, managed, "text")
+        dlg.show()
+        dlg.name.setText("команда")
+        dlg.lock.setChecked(True)
+        app.processEvents()
+        assert dlg.people.isVisible() and dlg.members() == [] and dlg.ok.isEnabled()
+        ev = managed.create_channel("text", dlg.name.text(), dlg.members())
+        dlg.close()
+        frame.open_channel(ev["id"])
+        assert frame.sidebar.items[ev["id"]].locked
+        frame.open_settings("startup")
+        app.processEvents()
+        assert frame.settings_view.scroll.horizontalScrollBar().maximum() == 0
+        frame.close_settings()
+        frame.s["game_mode"] = True
+        frame.update_previews()
+        assert resources.economy and resources.thumbnails.limit == 12 * resources.MB
+        frame.hide()
+        app.processEvents()
+        assert resources.hidden and not frame.sidebar._stream_timer.isActive()
+        frame.s["game_mode"] = False
+        frame.show()
+        app.processEvents()
+        assert not resources.hidden and not resources.economy
         book.activate(book.direct)
         assert frame.current == "friends"
         frame.friends.edit.setText("c"*64)

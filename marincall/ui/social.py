@@ -1,9 +1,10 @@
 """Room switcher, friend requests and non-modal call controls."""
-import secrets
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
                                QScrollArea, QVBoxLayout, QWidget)
+
+from ..permissions import managed_secret
 from . import dialogs
 from .theme import T
 from .widgets import Avatar, button, label
@@ -89,9 +90,11 @@ class Rail(QScrollArea):
         join = menu.addAction("Войти по коду")
         selected = menu.exec(self.mapToGlobal(self.rect().center()))
         if selected == create:
-            name = dialogs.ask_text(self.win, "Новая комната", "Название", ok="Создать")
+            name = dialogs.ask_text(self.win, "Новая комната", "Название", ok="Создать",
+                                    text="Вы станете владельцем и сможете назначать роли. "
+                                         "Для входа друзьям понадобится MarinCall 3.12.0 или новее.")
             if name:
-                self.book.enter(name, secrets.token_hex(16))
+                self.book.enter(name, managed_secret(self.book.base.uid))
         elif selected == join:
             dialogs.JoinDialog(self.win, self.book.active).exec()
 

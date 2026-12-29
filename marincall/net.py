@@ -294,6 +294,10 @@ class Mesh(QObject):
         super().__init__()
         self.s = settings
         self.me = settings.uid
+        self.excluded = frozenset()
+        self.reinstate_from = None
+        self.role_event = None
+        self.managed = False
         self.hello_fn = hello_fn
         self.lock = threading.RLock()
         self.peers_map = {}
@@ -443,12 +447,15 @@ class Mesh(QObject):
                         hashlib.sha256).hexdigest()
 
     def make_hello(self, remote):
-        return {"t": "hello", "app": APP_ID, "proto": PROTOCOL, "uid": self.me,
+        decision = self.role_event(remote) if self.role_event else None
+        return {"t": "hello", "decision": decision, "app": APP_ID, "proto": PROTOCOL, "uid": self.me,
                 "room": self.s.room_id(), "proof": self._proof(self.me, remote),
-                "addr": self.my_addr, **self.hello_fn()}
+                "addr": self.my_addr, "managed": self.managed, **self.hello_fn()}
 
     def _hello_ok(self, remote, hello):
         return (isinstance(hello, dict) and hello.get("app") == APP_ID and hello.get("proto") == PROTOCOL
+                and remote not in self.excluded and (self.me not in self.excluded or remote == self.reinstate_from)
+                and hello.get("managed", False) is self.managed
                 and hello.get("uid") == remote and hello.get("room") == self.s.room_id()
                 and hmac.compare_digest(str(hello.get("proof", "")), self._proof(remote, self.me)))
 
@@ -484,7 +491,8 @@ class Mesh(QObject):
             self.loop.call_soon_threadsafe(self._spawn, self._dial(uid, relay, list(addrs)))
 
     async def _dial(self, uid, relay, addrs):
-        if not self.running or uid in self.s.get("blocked", []):
+        if (not self.running or uid in self.excluded or uid in self.s.get("blocked", [])
+                or self.me in self.excluded and uid != self.reinstate_from):
             return
         if uid == self.me or uid in self.dialing or uid in self.peers_map or not self.ep:
             return
@@ -654,6 +662,8 @@ class Mesh(QObject):
 
     # ── sending (any thread) ────────────────────────────────────────
     def send(self, uid, obj):
+        if uid in self.excluded or self.me in self.excluded:
+            return False
         peer = self.peers_map.get(uid)
         if peer and self.loop:
             if obj.get("t") == "file":  # file producer threads only, never block the UI

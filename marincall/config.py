@@ -102,6 +102,7 @@ DEFAULTS = {
     "stream_audio": "system",   # "system" = the PC minus MarinCall, a dshow device, "" = none
     "stream_volume": 100,       # the sound of streams we watch, percent
     "camera_device": "",        # DirectShow video device for video calls, "" = the first one
+    "game_mode": False,
     "pause_preview_inactive": True,  # own share/camera preview pauses while another window is active
     # notifications
     "sounds": True,

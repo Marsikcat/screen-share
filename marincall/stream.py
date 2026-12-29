@@ -739,6 +739,15 @@ class VideoDecoder(QObject):
                 if packet.size == 0:
                     continue
                 index = packet.stream.index
+                if index == vindex and not self.show_video:
+                    # Keep draining the transport and decoding audio. Do not spend CPU
+                    # decoding invisible frames. Wait for a clean GOP when visible again.
+                    if keyframe:
+                        (av1 or video.codec_context).flush_buffers()
+                        keyframe = False
+                    continue
+                if index == vindex and not keyframe and av1 is not None:
+                    keyframe = True  # private PES has no reliable keyframe flags
                 if index == vindex and not keyframe and av1 is None:
                     if not packet.is_keyframe:
                         continue

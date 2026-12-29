@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QPlainT
                                QToolButton, QVBoxLayout, QWidget)
 
 from .. import video
+from ..resources import thumbnails as _thumbs
 from ..config import AUTO_FILE, MAX_FILE
 from ..audio import files_label
 from . import icons, richtext
@@ -20,7 +21,6 @@ from .widgets import Avatar, FlowLayout, IconButton, human_size
 
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
           "сентября", "октября", "ноября", "декабря"]
-_thumbs = {}
 
 
 def when(ts, full=True):

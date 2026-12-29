@@ -34,6 +34,11 @@ class MemberRow(QFrame):
         name.setStyleSheet(f"color: {readable(m['color']) if m['online'] else T.c['muted']};"
                            f"font-weight: 600;")
         col.addWidget(name)
+        if core.access.managed and core.access.role(self.uid) != "member":
+            from ..permissions import ROLES
+            role = QLabel(ROLES[core.access.role(self.uid)])
+            role.setProperty("role", "hint")
+            col.addWidget(role)
         st = m["state"]
         sub = ""
         if st.get("streaming"):

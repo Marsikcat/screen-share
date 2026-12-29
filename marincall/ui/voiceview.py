@@ -466,11 +466,10 @@ class VoiceView(QWidget):
         header.setFixedHeight(48)
         h = QHBoxLayout(header)
         h.setContentsMargins(16, 0, 16, 0)
-        ic = QLabel()
-        ic.setPixmap(icons.pixmap("volume", T.c["muted"], 22))
+        self.channel_icon = QLabel()
         self.title = QLabel()
         self.title.setStyleSheet(f"color: {T.c['header']}; font-weight: 700; font-size: {T.px(11)}pt;")
-        h.addWidget(ic)
+        h.addWidget(self.channel_icon)
         h.addWidget(self.title)
         h.addStretch(1)
         self.connection = button("Связь", "secondary", self._diagnostics)
@@ -583,6 +582,8 @@ class VoiceView(QWidget):
         ch = self.core.channel(self.cid)
         if not ch:
             return
+        self.channel_icon.setPixmap(icons.pixmap("lock" if ch.get("members") else "volume", T.c["muted"], 22))
+        self.channel_icon.setToolTip("Приватный канал" if ch.get("members") else "")
         self.title.setText(ch["name"])
         _clear(self.grid)
         self.tiles, self.big = {}, None
@@ -688,10 +689,10 @@ class VoiceView(QWidget):
         """Tell the decoder how big the picture is shown, and whether anyone sees it."""
         viewer = self.core.viewer
         self.core.cameras.set_visible(self.isVisible() and self.window_shown)
-        if self.full is not None:
-            shown = self.full
-        elif not self.window_shown:           # minimized / in the tray: just the sound
+        if not self.window_shown and not (self.full is not None and self.full.isActiveWindow()):
             shown = None
+        elif self.full is not None:
+            shown = self.full
         elif self.big is not None and self.isVisible():
             shown = self.big
         elif self.mini is not None and self.mini.isVisible():
@@ -840,6 +841,11 @@ class VoiceView(QWidget):
             tile.set_preview(self.preview)
 
     def _update_stats(self):
+        if not self.isVisible():
+            return
+        if self.core.reconnecting:
+            self.connection.setText(self.core.call_status())
+            return
         samples = [v[-1] for uid, v in self.core.mesh.history.items()
                    if v and uid in self.core.voice.allowed and v[-1]["rtt"] is not None]
         if samples:

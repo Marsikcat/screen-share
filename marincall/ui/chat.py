@@ -82,7 +82,7 @@ class HoverToolbar(QFrame):
         self.target = w
         mine = w.msg["author"] == self.view.core.me
         self.edit.setVisible(mine)
-        self.delete.setVisible(mine)
+        self.delete.setVisible(self.view.core.can_remove(w.msg))
         pinned = w.store.is_pinned(w.msg["id"])
         self.pin.setToolTip("Открепить" if pinned else "Закрепить – сообщение будет в списке 📌 канала")
         self.adjustSize()
@@ -284,12 +284,16 @@ class MessageList(QScrollArea):
         badge = QLabel()
         badge.setFixedSize(68, 68)
         badge.setAlignment(Qt.AlignCenter)
-        badge.setPixmap(icons.pixmap("hash", T.c["header"], 40, 2.2))
+        badge.setPixmap(icons.pixmap("lock" if ch.get("members") else "hash", T.c["header"], 40, 2.2))
         badge.setStyleSheet(f"background: {T.c['active']}; border-radius: 34px;")
         lay.addWidget(badge)
         lay.addWidget(label(f"Добро пожаловать в #{ch['name']}!", "h1"))
-        lay.addWidget(label(f"Это начало канала #{ch['name']}. История хранится у каждого участника "
-                            f"и сама досинхронизируется, когда вы снова в сети.", "muted", wrap=True))
+        if ch.get("members"):
+            intro = "Приватный канал. Сообщения и вложения видят только участники из списка доступа."
+        else:
+            intro = (f"Это начало канала #{ch['name']}. История хранится у участников "
+                     "и синхронизируется, когда вы снова в сети.")
+        lay.addWidget(label(intro, "muted", wrap=True))
         return w
 
     def _group_with(self, m, prev):
@@ -841,7 +845,9 @@ class ChatView(QWidget):
         dm = ch["kind"] == "dm"
         self.poll_btn.setVisible(not dm)
         self.call_btn.setVisible(dm and self.core.book is not None)
-        self.h_icon.setPixmap(icons.pixmap("at" if dm else "hash", T.c["muted"], 22))
+        icon = "at" if dm else "lock" if ch.get("members") else "hash"
+        self.h_icon.setPixmap(icons.pixmap(icon, T.c["muted"], 22))
+        self.h_icon.setToolTip("Приватный канал" if ch.get("members") else "")
         self.h_name.setText(ch["name"])
         topic = ch["topic"]
         if dm:

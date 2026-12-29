@@ -15,11 +15,13 @@ read-only archive and is not replicated.
 """
 
 import bisect
+import hashlib
 import json
 import re
 import time
 
 from .config import MAX_TEXT
+from .permissions import MANAGEMENT, ROLES
 
 UID_RE = re.compile(r"^[0-9a-f]{64}$")           # ed25519 public key
 LEGACY_UID_RE = re.compile(r"^[0-9a-f]{24}$")    # 2.x random ids
@@ -30,7 +32,7 @@ FILE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # messages in user-created channels.
 ID_LIMIT = 96
 KINDS = {"msg", "edit", "del", "react", "ch_new", "ch_ren", "ch_del", "profile", "room", "avatar",
-         "pin", "embed", "sound", "poll_new", "vote", "banner"}
+         "pin", "embed", "sound", "poll_new", "vote", "banner", "role", "remove"}
 FUTURE_KIND_RE = re.compile(r"^[a-z_]{1,16}$")
 FUTURE_LIMIT = 8192             # bytes: an event of a kind from a newer version, kept as it is
 
@@ -81,14 +83,14 @@ def canonical(ev):
     return json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def validate(ev, legacy=False, need_sig=True):
+def validate(ev, legacy=False, need_sig=True, suffix=""):
     """Normalise an event; None if it is malformed. Signatures are checked by Store.add."""
     if not isinstance(ev, dict):
         return None
     a, s, k = str(ev.get("a", "")), ev.get("s"), ev.get("k")
     if not (LEGACY_UID_RE if legacy else UID_RE).match(a) or not isinstance(s, int) or s < 1:
         return None
-    if ev.get("id") != f"{a}:{s}" or not isinstance(ev.get("ts"), int):
+    if not isinstance(k, str) or ev.get("id") != f"{a}:{s}{suffix}" or not isinstance(ev.get("ts"), int):
         return None
     if k not in KINDS:
         # a kind from a newer version: keep it and pass it on unchanged, so its author's log
@@ -135,7 +137,22 @@ def validate(ev, legacy=False, need_sig=True):
             out["topic"] = clean(ev.get("topic"), 200)
         elif k == "pin":
             out["on"] = bool(ev.get("on"))
+    elif k == "role":
+        target, role = ev.get("target"), ev.get("role")
+        if not isinstance(target, str) or not UID_RE.fullmatch(target) or not isinstance(role, str) or role not in ROLES or role == "owner":
+            return None
+        out.update(target=target, role=role)
+    elif k == "remove":
+        out["target"] = clean(ev.get("target"), ID_LIMIT)
+        if not out["target"]:
+            return None
     elif k == "ch_new":
+        if "members" in ev:
+            members = ev["members"]
+            if not isinstance(members, list) or not 1 <= len(members) <= 64 or not all(
+                    isinstance(u, str) and UID_RE.fullmatch(u) for u in members) or a not in members:
+                return None
+            out["members"] = sorted(set(members))
         out["kind"] = "voice" if ev.get("kind") == "voice" else "text"
         out["name"] = clean(ev.get("name"), 32)
         if not out["name"]:
@@ -195,8 +212,15 @@ def validate(ev, legacy=False, need_sig=True):
 
 
 class Store:
-    def __init__(self, room_dir, me, sign, verify):
+    def __init__(self, room_dir, me, sign, verify, access=None, private=None):
         """sign(bytes) -> 64-byte signature; verify(author_hex, bytes, sig_bytes) -> bool."""
+        self.access = access
+        self.private = private
+        self.scope = access.scope if access else b""
+        self.suffix = ""
+        if private:
+            self.scope += private["id"].encode() + b"/"
+            self.suffix = ":" + hashlib.sha256(self.scope).hexdigest()[:16]
         self.me = me
         self.sign, self.verify = sign, verify
         self.log_path = room_dir / "events3.jsonl"
@@ -232,10 +256,10 @@ class Store:
             with open(path, encoding="utf-8") as f:
                 for line in f:
                     try:
-                        ev = validate(json.loads(line), legacy=legacy)
+                        ev = validate(json.loads(line), legacy=legacy, suffix=self.suffix)
                     except ValueError:
                         continue
-                    if ev and ev["id"] not in self.events:
+                    if ev and ev["id"] not in self.events and self._permitted(ev):
                         self._apply(ev)
 
     def _append(self, ev):
@@ -263,13 +287,29 @@ class Store:
         out.sort(key=lambda e: (e["a"], e["s"]))
         return out
 
+    def _permitted(self, ev):
+        if not self.scope:
+            return ev["k"] not in ("role", "remove") and "members" not in ev
+        if self.private:
+            if ev["a"] not in self.private["members"] or ev["k"] not in (
+                    "msg", "react", "edit", "del", "remove", "embed", "pin", "poll_new", "vote"):
+                return False
+            if ev["k"] == "msg" and ev["ch"] != self.private["id"]:
+                return False
+        return ev["k"] not in MANAGEMENT or self.access.is_owner(ev["a"])
+
     def add(self, ev):
         """Store an event from the network. Returns the normalised event if it was new and
         genuinely signed by its author."""
-        ev = validate(ev)
-        if not ev or ev["id"] in self.events:
+        try:
+            ev = validate(ev, suffix=self.suffix)
+        except (ValueError, KeyError, TypeError, OverflowError):
             return None
-        if not self.verify(ev["a"], canonical(ev), bytes.fromhex(ev["sig"])):
+        if not ev or ev["id"] in self.events or not self._permitted(ev):
+            return None
+        if self.scope and ev["a"] in self.access.banned:
+            return None
+        if not self.verify(ev["a"], self.scope + canonical(ev), bytes.fromhex(ev["sig"])):
             return None
         self._apply(ev)
         self._append(ev)
@@ -277,15 +317,17 @@ class Store:
 
     def create(self, event_kind, **payload):
         seq = max(self.seqs.get(self.me, {0})) + 1
-        ev = validate({"id": f"{self.me}:{seq}", "a": self.me, "s": seq, "k": event_kind,
-                       "ts": now_ms(), **payload}, need_sig=False)
+        ev = validate({"id": f"{self.me}:{seq}{self.suffix}", "a": self.me, "s": seq, "k": event_kind,
+                       "ts": now_ms(), **payload}, need_sig=False, suffix=self.suffix)
         if not ev:
             return None
-        ev["sig"] = self.sign(canonical(ev)).hex()
+        ev["sig"] = self.sign(self.scope + canonical(ev)).hex()
         return self.add(ev)
 
     # ── state rebuild ───────────────────────────────────────────────
     def _apply(self, ev):
+        if self.scope and not self.private:
+            self.access.apply(ev)
         self.events[ev["id"]] = ev
         self.seqs.setdefault(ev["a"], set()).add(ev["s"])
         k, v = ev["k"], (ev["ts"], ev["id"])
@@ -310,8 +352,8 @@ class Store:
                 cur = self.edits.get(ev["target"])
                 if cur is None or v > cur[:2]:
                     self.edits[ev["target"]] = (*v, ev["text"])
-        elif k == "del":
-            if author_of(ev["target"]) == ev["a"]:
+        elif k in ("del", "remove"):
+            if k == "remove" or author_of(ev["target"]) == ev["a"]:
                 self.deleted.add(ev["target"])
         elif k == "react":
             per = self.reactions.setdefault(ev["target"], {}).setdefault(ev["emoji"], {})
@@ -322,6 +364,8 @@ class Store:
             name = display_name(text_channel_name(ev["name"]) if ev["kind"] == "text" else ev["name"])
             self.channels[ev["id"]] = {"id": ev["id"], "kind": ev["kind"], "name": name or "канал",
                                        "topic": "", "order": ev["ts"], "deleted": False, "_v": v}
+            if "members" in ev:
+                self.channels[ev["id"]]["members"] = ev["members"]
             for pending in self._pending_channels.pop(ev["id"], {}).values():
                 self._apply_channel_change(pending)
         elif k in ("ch_ren", "ch_del"):
@@ -380,13 +424,19 @@ class Store:
     def sort_key(msg):
         return (msg["ts"], msg["id"])
 
+    def accessible(self, cid, uid):
+        if self.scope and uid in self.access.banned:
+            return False
+        ch = self.channels.get(cid)
+        return bool(ch and not ch["deleted"] and ("members" not in ch or uid in ch["members"]))
+
     def channel_list(self, kind):
-        chans = [c for c in self.channels.values() if c["kind"] == kind and not c["deleted"]]
+        chans = [c for c in self.channels.values() if c["kind"] == kind and self.accessible(c["id"], self.me)]
         return sorted(chans, key=lambda c: (c["order"], c["id"]))
 
     def channel(self, cid):
         ch = self.channels.get(cid)
-        return ch if ch and not ch["deleted"] else None
+        return ch if self.accessible(cid, self.me) else None
 
     def visible_messages(self, cid):
         return [m for m in self.messages.get(cid, []) if m["id"] not in self.deleted]

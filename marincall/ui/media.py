@@ -79,10 +79,14 @@ _gif_timer = None
 
 def _check_gifs():
     """Play the GIFs you can see while the window is active; the rest stand still."""
+    from .. import resources
+    if not _gifs and _gif_timer is not None:
+        _gif_timer.stop()
     for w in list(_gifs):
         try:
             win = w.window()
-            on = (w.isVisible() and not w.visibleRegion().isEmpty() and win.isActiveWindow()
+            on = (not resources.economy and not resources.hidden and w.isVisible()
+                  and not w.visibleRegion().isEmpty() and win.isActiveWindow()
                   and w.core.s.get("animate_gifs", True))
             w.set_running(on)
         except RuntimeError:
@@ -109,6 +113,7 @@ class AnimatedImage(QWidget):
         _gifs.add(self)
         if _gif_timer is None:
             _gif_timer = QTimer(QApplication.instance(), interval=400, timeout=_check_gifs)
+        if not _gif_timer.isActive():
             _gif_timer.start()
         QTimer.singleShot(0, _check_gifs)
 
@@ -120,6 +125,8 @@ class AnimatedImage(QWidget):
             self.movie.setPaused(False)
         elif not on and state == QMovie.Running:
             self.movie.setPaused(True)
+        else:
+            return
         self.update()
 
     def paintEvent(self, e):

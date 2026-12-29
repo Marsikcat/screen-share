@@ -22,7 +22,7 @@ from . import firebase, mailbox
 from .net import N0_RELAY
 from .store import UID_RE, display_name
 
-META = {"room", "profile", "avatar", "banner", "ch_new", "ch_del", "ch_ren"}
+META = {"room", "profile", "avatar", "banner", "ch_new", "ch_del", "ch_ren", "role"}
 POLL = 15
 HEARTBEAT = 60
 LIFETIME = 150
@@ -61,7 +61,8 @@ def metadata(events, me):
         if ev["a"] != me or k not in META:
             continue
         key = k, ev["id"] if k == "ch_new" else ev.get("target")
-        if key not in latest or (ev["ts"], ev["id"]) > (latest[key]["ts"], latest[key]["id"]):
+        if key not in latest or (ev["s"] > latest[key]["s"] if k == "role" else
+                                 (ev["ts"], ev["id"]) > (latest[key]["ts"], latest[key]["id"])):
             latest[key] = ev
     return sorted(latest.values(), key=lambda e: e["s"])
 
@@ -140,7 +141,7 @@ class Directory:
             overflow = True
         if len(_json(state)) > 190_000:
             # A large room should still have discovery and mail. P2P sync has the complete log.
-            state["events"] = [ev for ev in events if ev["k"] in ("room", "profile", "avatar")]
+            state["events"] = [ev for ev in events if ev["k"] in ("room", "profile", "avatar", "role")]
             overflow = True
         rev = _digest(state)
         patch = {}

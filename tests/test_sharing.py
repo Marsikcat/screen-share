@@ -75,7 +75,11 @@ def test_live_codec_and_control(codec):
         assert sender.start(dict(kind="test"), dict(fps=24, h=180, kbps=550), "cpu", "", codec)
         proc = sender.proc
         start = time.monotonic()
-        while time.monotonic() - start < 8 and sender.running:
+        resume = None
+        while time.monotonic() - start < 12 and sender.running:
+            if resume and time.monotonic() >= resume:
+                decoder.show_video = True
+                resume = None
             app.processEvents()
             if sender._bytes and not sender.tap:
                 sender.tap = decoder.feed  # a late join
@@ -87,6 +91,9 @@ def test_live_codec_and_control(codec):
                     sender.change_audio("apps", [])
                     sender.quality.level = 2
                     sender._send_control()
+                if len(frames) == 8:
+                    decoder.show_video = False
+                    resume = time.monotonic() + 0.4
                 if len(frames) == 13:
                     sender.quality.level = 0
                     sender.change_audio("", [])

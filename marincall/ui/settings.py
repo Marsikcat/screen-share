@@ -488,6 +488,43 @@ class SettingsView(QWidget):
                                "меню значка в трее.", self.s["close_to_tray"],
                                lambda on: self._set("close_to_tray", on)))
 
+        from PySide6.QtCore import QTimer
+        from .. import resources
+        v.addWidget(section("Производительность"))
+
+        def game_mode(on):
+            self._set("game_mode", on)
+            self.win.update_previews()
+
+        v.addWidget(switch_row("Игровой режим", "Уменьшает кеш изображений и приостанавливает анимацию "
+                               "аватаров и GIF в чате. Пока вы в игре, входящее видео на паузе. "
+                               "Звук и ваша трансляция продолжаются.", self.s.get("game_mode", False), game_mode))
+        stats = label("", "muted", wrap=True)
+
+        def refresh():
+            memory = resources.working_set()
+            size = (resources.avatars.used + resources.thumbnails.used) / resources.MB
+            limit = (resources.avatars.limit + resources.thumbnails.limit) // resources.MB
+            prefix = f"Основной процесс · {memory / resources.MB:.0f} МБ\n" if memory else ""
+            stats.setText(prefix + f"Кеш изображений · {size:.1f} из {limit} МБ")
+
+        def release():
+            from PySide6.QtGui import QPixmapCache
+            resources.avatars.clear()
+            resources.thumbnails.clear()
+            QPixmapCache.clear()
+            for c in self.win.book.all.values() if self.win.book else [self.core]:
+                c._sb_pcm.clear()
+                c.voice._effect_cache.clear()
+            refresh()
+
+        refresh()
+        QTimer(stats, interval=3000, timeout=refresh).start()
+        v.addSpacing(10)
+        v.addWidget(stats)
+        v.addSpacing(8)
+        v.addWidget(button("Очистить кеш в памяти", "secondary", release), 0, Qt.AlignLeft)
+
     def page_about(self, v):
         v.addWidget(label(APP_NAME, "h1"))
         v.addWidget(label(f"Версия {VERSION}", "muted"))
