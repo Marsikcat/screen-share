@@ -4,6 +4,7 @@ av>=12
 numpy>=1.26
 mss>=10
 Pillow>=10
-iroh>=1.1
+# Mesh uses uniffi_set_event_loop, which is absent from the 2.0 bindings.
+iroh==1.1.0
 pywebrtc-audio>=0.2
 pynacl>=1.5
