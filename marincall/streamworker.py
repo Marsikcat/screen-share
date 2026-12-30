@@ -69,6 +69,35 @@ class _WindowInput:
         for img in self._frames:
             yield av.VideoFrame.from_ndarray(img, format="bgra")
 
+    def close(self):
+        self._frames.close()
+
+
+class _Curtain:
+    """A synthetic pause card. No desktop, no retained frame and no audio input."""
+    def __init__(self, size):
+        import numpy as np
+        # The encoder scales this static graphic to the original output size.
+        scale = min(1.0, 960 / max(size))
+        w, h = (_even(n * scale) for n in size)
+        y, x = np.ogrid[:h, :w]
+        x, y = (x - w / 2) / min(size), (y - h / 2) / min(size)
+        radius = x*x + y*y
+        card = np.empty((h, w, 4), np.uint8)
+        card[:] = (43, 29, 18, 255)
+        card[radius < .024] = (79, 49, 29, 255)
+        card[radius < .015] = (214, 98, 53, 255)
+        card[(abs(abs(x) - .032) < .016) & (abs(y) < .057)] = 255
+        self.card = card
+
+    def decode(self, video=0):
+        import av
+        while True:
+            yield av.VideoFrame.from_ndarray(self.card, format="bgra")
+
+    def close(self):
+        pass
+
 
 class Worker:
     def __init__(self, cfg):
@@ -78,13 +107,17 @@ class Worker:
         self.out = self.video = self.audio = None
         self.t0 = 0.0
         self.level = 0
+        self.requested = cfg["source"]
+        self.failed_source = None
         self.inputs = (cfg.get("audio", ""), cfg.get("apps", []))
 
     def _commands(self, sock):
         try:
             with sock.makefile("rb") as control:
-                while line := control.readline(4096):
+                while line := control.readline(65536):
                     msg = json.loads(line)
+                    if self.cfg.get("switchable") and "source" in msg:
+                        self.requested = msg["source"]
                     if "audio" in msg:
                         self.inputs = (msg["audio"], msg.get("apps", []))
                     if "level" in msg:
@@ -97,6 +130,8 @@ class Worker:
         import av
         src, fps, nvenc = self.cfg["source"], self.cfg["fps"], self.name.endswith("_nvenc")
         target = self.cfg.get("height")
+        if src["kind"] == "pause":
+            return _Curtain(getattr(self, "size", (1280, 720)))
         if src["kind"] == "test":                       # tools/screens.py: no real screen involved
             return av.open(f"testsrc2=s=1280x720:r={fps}", format="lavfi")
         if src["kind"] == "camera_test":                # …and no real webcam
@@ -115,7 +150,7 @@ class Worker:
         if src["kind"] == "monitor" and src.get("dxgi") is not None:
             graph = f"ddagrab=output_idx={src['dxgi']}:framerate={fps}:draw_mouse=1"
             scale = target if target and src.get("height", 0) > target else None
-            if scale or not nvenc:                       # otherwise the frames never leave the GPU
+            if scale or not nvenc or self.video is not None:                       # otherwise the frames never leave the GPU
                 graph += ",hwdownload,format=bgra"
                 if scale:
                     graph += f",scale=-2:{scale}:flags=bicubic"
@@ -126,6 +161,13 @@ class Worker:
                         video_size=f"{src['width']}x{src['height']}")
             return av.open("desktop", format="gdigrab", options=opts)
         if src.get("hwnd"):
+            if src.get("pid"):
+                from .appaudio import process
+                pid = ctypes.c_ulong()
+                ctypes.windll.user32.GetWindowThreadProcessId(ctypes.c_void_p(src["hwnd"]), ctypes.byref(pid))
+                birth = src.get("audio_birth")
+                if pid.value != src["pid"] or (birth and (process(pid.value) or {}).get("birth") != birth):
+                    raise OSError("Выбранное окно больше недоступно")
             # by the window itself, not its title (a browser changes it with every tab), and with
             # what games and hardware-accelerated windows really draw, even when covered
             try:
@@ -140,6 +182,9 @@ class Worker:
         from .encoding import configure
         w, h = frame.width, frame.height
         target = cfg.get("height")
+        if cfg["source"]["kind"] == "pause" and target:
+            # A quality tier can start while paused. Do not lock it to the card's dimensions.
+            w, h = target * 16 / 9, target
         if frame.format.name != "d3d11" and target and h > target:
             w, h = w * target / h, target
         self.size = (_even(w), _even(h))
@@ -160,6 +205,61 @@ class Worker:
             for p in packets:
                 self.out.mux(p)
 
+    def _pictures(self, vin, first):
+        """Replace only the input. The output clock, audio track and TS muxer stay alive."""
+        source = self.cfg["source"]
+        iterator = vin.decode(video=0)
+        tick = self.t0
+        changed = True
+        try:
+            while not self.stopping.is_set():
+                request = self.requested
+                if request != source:
+                    if hasattr(vin, "close"):
+                        vin.close()
+                    source = self.cfg["source"] = request
+                    first = None
+                    changed = True
+                    vin = None
+                try:
+                    if vin is None:
+                        vin = self._open_video()
+                        iterator = vin.decode(video=0)
+                    frame = first if first is not None else next(iterator)
+                    first = None
+                except Exception as exc:
+                    if self.stopping.is_set():
+                        return
+                    if source != self.requested:
+                        continue
+                    if not self.cfg.get("switchable") or source["kind"] == "pause":
+                        raise
+                    if hasattr(vin, "close"):
+                        vin.close()
+                    self.failed_source = source
+                    _say(f"PAUSE Источник недоступен. Показ на паузе ({exc})")
+                    vin = _Curtain(self.size)
+                    iterator = vin.decode()
+                    changed = True
+                    continue
+                paused = source["kind"] == "pause" or source == self.failed_source
+                if paused:
+                    if not changed:
+                        self.stopping.wait(.18)
+                elif source["kind"] in ("test", "camera_test"):
+                    now = time.perf_counter()
+                    if changed:
+                        tick = now
+                    self.stopping.wait(max(0, tick - now))
+                    tick += 1 / self.cfg["fps"]
+                if source != self.requested:
+                    continue
+                yield frame, changed, paused
+                changed = False
+        finally:
+            if hasattr(vin, "close"):
+                vin.close()
+
     def _video_loop(self, vin, first):
         from av.video.reformatter import VideoReformatter
         vs, fps = self.video, self.cfg["fps"]
@@ -169,30 +269,41 @@ class Worker:
         last = encoded = -1
         ctx, level, quiet = vs.codec_context, 0, 0
         key = -fps
-        frames = [first]
-        stream = vin.decode(video=0)
-        paced = self.cfg["source"]["kind"] in ("test", "camera_test")    # generators, not live
-        while not self.stopping.is_set():
-            frame = frames.pop() if frames else next(stream)
-            if paced:
-                time.sleep(max(0.0, self.t0 + (last + 1) / fps - time.perf_counter()))
+        base = vs.codec_context
+        for frame, changed, paused in self._pictures(vin, first):
+            if changed:
+                key, quiet, encoded, level = -fps, 0, -1, -1
+                if base.pix_fmt == "d3d11" and frame.format.name != "d3d11":
+                    # The original zero-copy surface belongs to the old monitor.
+                    # Keep the codec and timebase, but accept frames from system RAM.
+                    from .encoding import CPU
+                    for name in (self.name, CPU[self.name.split("_")[0]]):
+                        try:
+                            new = av.CodecContext.create(name, "w")
+                            configure(new, name, self.size, fps, self.cfg["kbps"], "bgra")
+                            new.open()
+                            self.name, base = name, new
+                            break
+                        except Exception:
+                            if name == CPU[self.name.split("_")[0]]:
+                                raise
             # wall-clock timestamps: the sound runs on the same clock
             pts = max(last + 1, round((time.perf_counter() - self.t0) * fps))
             last = pts
             if level != self.level:
                 level = self.level
                 if level == 0:
-                    ctx = vs.codec_context
+                    ctx = base
                 else:
                     try:
                         new = av.CodecContext.create(self.name, "w")
                         rate = int(self.cfg["kbps"] * (0.65 ** level))
-                        configure(new, self.name, self.size, fps, rate, vs.codec_context.pix_fmt)
+                        configure(new, self.name, self.size, fps, rate, base.pix_fmt)
                         new.open()
                         ctx = new
                     except Exception:
                         # Some drivers allow only one session. Frame pacing still adapts.
-                        ctx = vs.codec_context
+                        ctx = base
                 key = -fps
             stride = (1, 2, 3, 5)[level]
             if quiet >= fps and self.cfg.get("idle", True) and self.cfg["source"]["kind"] in ("window", "monitor"):
@@ -202,16 +313,22 @@ class Worker:
             encoded = pts
             # checked on every frame: a window that is resized, or a capture that changes its
             # format, must not hand the encoder a picture of another size (that ends the stream)
-            if frame.format.name != "d3d11" and (frame.format.name != vs.codec_context.pix_fmt
+            if (not paused and frame.format.name != "d3d11" and
+                    abs(frame.width * self.size[1] - frame.height * self.size[0]) > max(self.size) * 2):
+                from .wgc import _fit
+                frame = av.VideoFrame.from_ndarray(_fit(frame.to_ndarray(format="bgra"), self.size[::-1]), format="bgra")
+            if frame.format.name != "d3d11" and (frame.format.name != ctx.pix_fmt
                                                  or (frame.width, frame.height) != self.size):
                 frame = reformat.reformat(frame, width=self.size[0], height=self.size[1],
-                                          format=vs.codec_context.pix_fmt, interpolation="BICUBIC", threads=2)
+                                          format=ctx.pix_fmt, interpolation="BICUBIC", threads=2)
             frame.pts = pts
             frame.time_base = Fraction(1, fps)
             force = pts - key >= fps
             frame.pict_type = 1 if force else 0
             if force:
                 key = pts
+            if self.requested != self.cfg["source"]:
+                continue
             packets = ctx.encode(frame)
             for packet in packets:
                 packet.stream = vs
@@ -240,8 +357,10 @@ class Worker:
             silence = np.zeros(BLOCK, np.int16)
             try:
                 while not self.stopping.is_set():
-                    if current != self.inputs:
-                        current = self.inputs
+                    paused = self.requested["kind"] == "pause" or self.requested == self.failed_source
+                    inputs = ("", []) if paused else self.inputs
+                    if current != inputs:
+                        current = inputs
                         mixer.configure(*current)
                     wait = self.t0 + (sent + BLOCK // 2) / SR - time.perf_counter()
                     if wait > 0:
@@ -257,7 +376,7 @@ class Worker:
             while not self.stopping.is_set():
                 due = int((time.perf_counter() - self.t0) * SR) - sent
                 if due >= len(tone):
-                    encode(pcm)
+                    encode(np.zeros_like(pcm) if self.requested["kind"] == "pause" else pcm)
                 else:
                     time.sleep(0.005)
 
@@ -315,8 +434,6 @@ class Worker:
             self.stopping.set()
             if thread:
                 thread.join(timeout=0.5)
-            if hasattr(vin, "close"):
-                vin.close()
             sock.close()
         if errors:
             raise errors[0]

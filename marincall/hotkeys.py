@@ -28,6 +28,7 @@ ACTIONS = {
     "toggle_mute": ("Вкл/выкл микрофон", ""),
     "toggle_deafen": ("Вкл/выкл звук", "Выключает и звук, и микрофон"),
     "ptt": ("Режим рации", "Держите — микрофон включён. Работает, если в «Голос и звук» выбран режим рации"),
+    "pause_stream": ("Пауза / продолжение показа", "Скрывает изображение и звук эфира. Голос остаётся включён."),
     "toggle_stream": ("Демонстрация экрана", "Начать (откроется выбор экрана) или остановить"),
     "join_voice": ("Зайти в голосовой канал", "В тот, где вы были последним"),
     "leave_voice": ("Отключиться от голосового канала", ""),
@@ -38,6 +39,7 @@ ACTIONS = {
 IN_APP = [
     ("Ctrl+K", "Быстрый переход к каналу"),
     ("Ctrl+F", "Поиск по сообщениям"),
+    ("Ctrl+I", "Центр уведомлений"),
     ("Alt+↑ / Alt+↓", "Предыдущий / следующий канал"),
     ("Alt+Shift+↑ / Alt+Shift+↓", "Предыдущий / следующий непрочитанный канал"),
     ("Ctrl+E", "Эмодзи"),
@@ -56,6 +58,7 @@ DEFAULTS = {
     "toggle_deafen": {"vk": 0x44, "mods": ["ctrl", "shift"]},   # Ctrl+Shift+D
     "ptt": {"vk": 0x56, "mods": []},                            # V
     "toggle_stream": None,
+    "pause_stream": {"vk": 0x50, "mods": ["ctrl", "shift"]},  # Ctrl+Shift+P
     "join_voice": None,
     "leave_voice": None,
     "show_window": None,
@@ -99,6 +102,10 @@ def normalized(hotkeys):
     for k, v in (hotkeys or {}).items():
         if k in out and (v is None or (isinstance(v, dict) and isinstance(v.get("vk"), int))):
             out[k] = v
+    # Do not silently duplicate a user's existing global binding on upgrade.
+    if hotkeys and "pause_stream" not in hotkeys and any(
+            key != "pause_stream" and binding == out["pause_stream"] for key, binding in out.items()):
+        out["pause_stream"] = None
     return out
 
 

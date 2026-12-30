@@ -48,6 +48,7 @@ class Core(QObject, Calls, Transfers, Channels):
     cache_cleared = Signal()
     room_changed = Signal()
     read_changed = Signal()
+    inbox_changed = Signal()
     seen_changed = Signal(str)              # a conversation: the other person read further
     stream_changed = Signal()
     sounds_changed = Signal()               # the room's soundboard list
@@ -59,6 +60,7 @@ class Core(QObject, Calls, Transfers, Channels):
     def __init__(self, settings):
         super().__init__()
         self.s = settings
+        self._inbox_save = QTimer(self, singleShot=True, interval=500, timeout=settings.save)
         self.direct = False
         self.book = self.call = None
         self._rings = {}
@@ -112,6 +114,7 @@ class Core(QObject, Calls, Transfers, Channels):
         self.sender = StreamSender(self.mesh)
         self.preview = SourcePreview()      # what the streamer sees of their own stream
         self.sender.stopped.connect(self._on_stream_stopped)
+        self.sender.source_failed.connect(self._source_failed)
         self.sender.warning.connect(lambda m: self.toast.emit(m, "error"))
         self.viewer = StreamViewer(self.mesh, self.voice)
         self.viewer.closed.connect(self._on_viewer_closed)
@@ -182,6 +185,9 @@ class Core(QObject, Calls, Transfers, Channels):
         else:
             self.mesh.detach()
         self.cloud.stop()
+        if self._inbox_save.isActive():
+            self._inbox_save.stop()
+            self.s.save()
         self._mail_save.stop()
         for store in (self.store, *self.private.values(), *self.dms.values()):
             store.history.close()
@@ -195,6 +201,8 @@ class Core(QObject, Calls, Transfers, Channels):
         return {"voice": self.my_voice, "muted": bool(self.s["muted"]),
                 "deafened": bool(self.s["deafened"]), "streaming": self.sender.running,
                 "custom": self.s.get("custom_status", ""), "game": self._game,
+                "decoration": self.s.get("decoration", ""),
+                "share_paused": self.sender.running and self.sender.paused,
                 "name": self.s["name"], "color": self.s["color"],
                 "avatar": self.s.get("avatar", ""), "banner": self.s.get("banner", ""),
                 "speaking": self.voice.gate, "status": self.my_status(), "camera": self.camera.running}
@@ -260,7 +268,8 @@ class Core(QObject, Calls, Transfers, Channels):
             status = "online"
         return {"uid": uid, "name": name, "color": color, "online": online, "status": status,
                 "found": bool(hint) and not online, "friend": uid in self.s["friends"] or bool(self.book and self.book.accepted(uid)),
-                "state": state, "avatar": self.avatar_path(uid)}
+                "state": state, "avatar": self.avatar_path(uid),
+                "decoration": state.get("decoration", "") if isinstance(state.get("decoration"), str) else ""}
 
     def avatar_path(self, uid):
         """The picture someone chose, if we have it (it is fetched from peers like any file)."""
@@ -1025,8 +1034,8 @@ class Core(QObject, Calls, Transfers, Channels):
                     self.request_file(f["id"], prefer=msg["author"], only=peer)
             self.typing.get(msg["ch"], {}).pop(msg["author"], None)
             self.message_added.emit(msg["ch"], msg)
-            if live and msg["author"] != self.me:
-                self._maybe_notify(msg, store)
+            if msg["author"] != self.me and (live or msg["ts"] > self.s["read"].get(msg["ch"], 0)):
+                self._maybe_notify(msg, store, live)
             if msg.get("reply"):
                 self.message_changed.emit(msg["ch"], msg["reply"])
         elif k in ("edit", "react", "pin", "poll_new", "vote"):
@@ -1036,6 +1045,12 @@ class Core(QObject, Calls, Transfers, Channels):
         elif k in ("del", "remove"):
             m = store.msg_by_id.get(ev["target"])
             if m and m["id"] in store.deleted:
+                rows = self.s.get("inbox", [])
+                kept = [row for row in rows if (row["ch"], row["id"]) != (m["ch"], m["id"])]
+                if len(rows) != len(kept):
+                    self.s["inbox"] = kept
+                    self._inbox_save.start()
+                    self.inbox_changed.emit()
                 self.message_removed.emit(m["ch"], m["id"])
                 if m.get("reply"):
                     self.message_changed.emit(m["ch"], m["reply"])
@@ -1078,13 +1093,35 @@ class Core(QObject, Calls, Transfers, Channels):
         name = re.escape(self.s["name"])
         return bool(name and re.search(rf"@({name}|все|everyone)(?!\w)", text, re.IGNORECASE))
 
-    def _maybe_notify(self, msg, store):
-        if self.do_not_disturb():                # «Не беспокоить»: no pop-ups, no sounds
+    def record_notice(self, kind, uid, ident, cid="", ts=None):
+        rows = self.s.get("inbox", [])
+        if any(row["id"] == ident and row["ch"] == cid for row in rows):
+            return
+        entry = dict(kind=kind, uid=uid, id=ident, ch=cid, ts=ts or int(time.time()*1000), read=False)
+        self.s["inbox"] = sorted([entry, *rows], key=lambda r: r["ts"], reverse=True)[:250]
+        self._inbox_save.start()
+        self.inbox_changed.emit()
+
+    def snoozed(self):
+        return self.s.get("snooze_until", 0) > time.time()
+
+    def alert_allowed(self, cid, important):
+        mode, until = self.s.get("channel_alerts", {}).get(cid, ["default", 0])
+        if self.do_not_disturb() or self.snoozed() or until > time.time() or mode == "silent":
+            return False
+        return important or mode == "all" or (mode == "default" and not self.s["notify_mentions_only"])
+
+    def _maybe_notify(self, msg, store, live=True):
+        cid = msg["ch"]
+        parent = store.msg_by_id.get(msg["reply"])
+        reply = parent and parent["ch"] == cid and parent["author"] == self.me
+        mention = store.may_mention(msg) and self.mentions_me(store.text_of(msg))
+        if reply or mention:
+            self.record_notice("reply" if reply else "mention", msg["author"], msg["id"], cid, msg["ts"])
+        personal = cid.startswith("dm:")
+        if not live or not self.alert_allowed(cid, personal or mention or reply):
             return
         text = store.text_of(msg)
-        personal = msg["ch"].startswith("dm:")          # a direct message counts as a mention
-        if self.s["notify_mentions_only"] and not (personal or self.mentions_me(text)):
-            return
         text = re.sub(r"\|\|(.+?)\|\|", "▒▒▒", text, flags=re.S)        # spoilers stay hidden
         body = text or files_label(msg["files"])
         if personal:
@@ -1585,6 +1622,33 @@ class Core(QObject, Calls, Transfers, Channels):
             self.voice.play("stream")
         self._broadcast_state()
         self.stream_changed.emit()
+
+    def switch_stream(self, source):
+        if not self.sender.running:
+            return
+        self.sender.switch(source, self.s["stream_audio"])
+        self.preview.start(source)
+        self.stream_info = source["label"]
+        self._broadcast_state()
+        self.stream_changed.emit()
+
+    def pause_stream(self, paused=None):
+        if not self.sender.running:
+            return
+        paused = not self.sender.paused if paused is None else paused
+        self.sender.set_paused(paused)
+        if paused:
+            self.preview.stop()
+        else:
+            self.preview.start(self.sender.source)
+        self.stream_info = "Показ на паузе" if paused else self.sender.source["label"]
+        self._broadcast_state()
+        self.stream_changed.emit()
+
+    def _source_failed(self, reason):
+        if self.sender.running and not self.sender.paused:
+            self.pause_stream(True)
+            self.toast.emit(reason, "error")
 
     def stop_stream(self):
         if self.sender.stop():

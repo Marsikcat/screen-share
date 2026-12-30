@@ -42,7 +42,7 @@ class MemberRow(QFrame):
         st = m["state"]
         sub = ""
         if st.get("streaming"):
-            sub = "В эфире"
+            sub = "Показ на паузе" if st.get("share_paused") else "В эфире"
         elif st.get("voice"):
             ch = core.store.channel(st["voice"])
             sub = f"Голос · {ch['name']}" if ch else ""

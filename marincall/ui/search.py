@@ -1,6 +1,14 @@
 """Search through the history (Ctrl+F) and the message cards it shares with the pins popup."""
 
 import html
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from PySide6.QtCore import QObject, QDate, QSize
+from PySide6.QtGui import QImageReader, QPixmap, QIcon
+from PySide6.QtWidgets import QComboBox, QDateEdit, QGridLayout, QSizePolicy
+from .. import finder, video
+from .widgets import button, human_size
 import re
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -88,6 +96,52 @@ class MessageCard(QFrame):
             self.clicked.emit(self.cid, self.mid)
 
 
+_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="history-search")
+
+
+class _Query(QObject):
+    ready = Signal(object)
+    thumb = Signal(str, object)
+    error = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.cancel = threading.Event()
+
+    def run(self, channels, options, path_for):
+        try:
+            rows = finder.find(channels, **options, cancelled=self.cancel.is_set)
+            if self.cancel.is_set():
+                return
+            self.ready.emit(rows)
+            seen = set()
+            for _, f in rows[:24]:
+                if self.cancel.is_set():
+                    break
+                if not f or f["id"] in seen or finder.attachment_kind(f) not in ("image", "video"):
+                    continue
+                seen.add(f["id"])
+                path = path_for(f["id"])
+                if not path:
+                    continue
+                try:
+                    if finder.attachment_kind(f) == "video":
+                        image = video.probe(path, (280, 172)).get("thumb")
+                    else:
+                        reader = QImageReader(str(path))
+                        reader.setAutoTransform(True)
+                        if not reader.size().isValid():
+                            continue
+                        reader.setScaledSize(reader.size().scaled(280, 172, Qt.KeepAspectRatio))
+                        image = reader.read()
+                    if image is not None and not image.isNull():
+                        self.thumb.emit(f["id"], image)
+                except Exception:
+                    continue  # a damaged or incomplete file keeps its generic icon
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
 class SearchPanel(QWidget):
     """The right column while searching: a query, where to look, the results."""
 
@@ -124,7 +178,7 @@ class SearchPanel(QWidget):
             b.setCheckable(True)
             b.setChecked(i == 0)
             b.setCursor(Qt.PointingHandCursor)
-            b.setStyleSheet(f"QToolButton {{ border: none; padding: 4px 10px; border-radius: 4px;"
+            b.setStyleSheet(f"QToolButton {{ border: none; padding: 4px 7px; border-radius: 4px;"
                             f"color: {T.c['muted']}; font-weight: 600; }}"
                             f"QToolButton:checked {{ background: {T.c['active']}; color: {T.c['header']}; }}"
                             f"QToolButton:hover {{ color: {T.c['header']}; }}")
@@ -135,19 +189,88 @@ class SearchPanel(QWidget):
         scope.addWidget(self.count)
         lay.addLayout(scope)
 
+        self.gallery = QToolButton()
+        self.gallery.setText("Галерея")
+        self.gallery.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.gallery.setCheckable(True)
+        self.gallery.setIcon(icons.icon("folder", T.c["icon"], 17))
+        self.gallery.setStyleSheet(b.styleSheet())
+        scope.insertWidget(2, self.gallery)
+        self.author = QComboBox()
+        self.author.setAccessibleName("Автор")
+        self.author.addItem("Все авторы", None)
+        self.period = QComboBox()
+        self.period.addItems(["За всё время", "Сегодня", "За 7 дней", "За 30 дней", "Выбрать дату"])
+        self.day = QDateEdit(QDate.currentDate())
+        self.day.setCalendarPopup(True)
+        self.day.setDisplayFormat("dd.MM.yyyy")
+        self.day.hide()
+        self.kind = QComboBox()
+        for name, value in (("Любой тип", ""), ("С вложениями", "any"), ("Изображения", "image"),
+                            ("Видео", "video"), ("Аудио", "audio"), ("Другие файлы", "file")):
+            self.kind.addItem(name, value)
+        filters = QGridLayout()
+        filters.setSpacing(6)
+        for i, widget in enumerate((self.author, self.period, self.kind, self.day)):
+            widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            filters.addWidget(widget, i // 2, i % 2)
+        lay.addLayout(filters)
+        self.offset = 0
+        self.job = None
+        self.thumbs = {}
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         lay.addWidget(self.scroll, 1)
         self._timer = QTimer(self, singleShot=True, interval=250, timeout=self.run)
-        self.input.textChanged.connect(lambda _: self._timer.start())
+        self.input.textChanged.connect(self._edited)
+        for combo in (self.author, self.kind, self.period):
+            combo.currentIndexChanged.connect(self.run)
+        self.day.dateChanged.connect(self.run)
+        self.gallery.toggled.connect(self.run)
+        self.core.message_removed.connect(self._refresh)
+        self.core.message_changed.connect(self._refresh)
+        self.core.channels_changed.connect(self._refresh)
+
         self.input.returnPressed.connect(self.run)
         self.group.idClicked.connect(lambda _: self.run())
         self.run()
 
+    def _refresh(self, *_):
+        if self.isVisible():
+            self._edited()
+
+    def _edited(self, *_):
+        self._cancel()
+        self._timer.start()
+
+    def _cancel(self):
+        if self.job:
+            self.job.cancel.set()
+            self.job = None
+
+    def hideEvent(self, e):
+        self._timer.stop()
+        self._cancel()
+        super().hideEvent(e)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        chosen = self.author.currentData()
+        self.author.blockSignals(True)
+        self.author.clear()
+        self.author.addItem("Все авторы", None)
+        authors = {uid for st in [self.core.store, *self.core.private.values(), *self.core.dms.values()]
+                   for uid in st.seqs}
+        for uid in sorted(authors, key=self.core.name_of):
+            self.author.addItem(self.core.name_of(uid), uid)
+        self.author.setCurrentIndex(max(0, self.author.findData(chosen)))
+        self.author.blockSignals(False)
+        self.run()
+
     def set_context(self, cid):
         self.cid = cid
-        if self.group.checkedId() == 1:
+        if self.group.checkedId() == 1 and self.isVisible():
             self.run()
 
     def focus(self):
@@ -160,27 +283,122 @@ class SearchPanel(QWidget):
         else:
             super().keyPressEvent(e)
 
-    def run(self):
-        query = self.input.text().strip()
-        body = QWidget()
-        col = QVBoxLayout(body)
-        col.setContentsMargins(0, 0, 4, 12)
-        col.setSpacing(6)
-        here = self.group.checkedId() == 1 and self.cid
-        if not query:
+    def run(self, *_):
+        self.offset = 0
+        self._query()
+
+    def _query(self):
+        self._timer.stop()
+        self._cancel()
+        self.thumbs = {}
+        self.day.setVisible(self.period.currentIndex() == 4)
+        self.words = self.input.text().casefold().split()
+        self.count.setText("")
+        pane = QWidget()
+        self.col = QVBoxLayout(pane)
+        self.col.setContentsMargins(0, 0, 6, 12)
+        self.col.setSpacing(6)
+        self.scroll.setWidget(pane)
+        author, period, kind = self.author.currentData(), self.period.currentIndex(), self.kind.currentData()
+        if not (self.words or author or period or kind or self.gallery.isChecked()):
+            self.col.addWidget(label("Введите текст, выберите фильтр или откройте галерею вложений.", "hint", wrap=True))
+            self.col.addStretch()
+            return
+        since = until = 0
+        if period:
+            day = self.day.date().toPython() if period == 4 else date.today() - timedelta(days=(0, 0, 6, 29)[period])
+            since = int(datetime.combine(day, datetime.min.time()).timestamp()*1000)
+            if period == 4:
+                until = int(datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp()*1000)
+        here = self.group.checkedId() == 1
+        channels = finder.snapshot(self.core, self.cid if here else None)
+        opts = dict(query=self.input.text(), author=author, since=since, until=until, kind=kind,
+                    gallery=self.gallery.isChecked(), limit=25, offset=self.offset)
+        self.job = _Query()
+        self.job.ready.connect(self._display)
+        self.job.thumb.connect(self._thumbnail)
+        self.job.error.connect(self._error)
+        self.count.setText("…")
+        _pool.submit(self.job.run, channels, opts, self.core.file_path)
+
+    def _error(self, reason):
+        if self.job and self.sender() is self.job:
             self.count.setText("")
-            col.addWidget(label("Введите слово или часть фразы – найдутся сообщения из всех каналов "
-                                "и личных переписок, которые хранятся у вас.", "hint", wrap=True))
-        else:
-            results = self.core.search(query, self.cid if here else None, limit=100)
-            self.count.setText(f"Найдено: {len(results)}" + ("+" if len(results) == 100 else ""))
-            if not results:
-                col.addWidget(label("Ничего не нашлось. Попробуйте другое слово"
-                                    + (" или ищите везде." if here else "."), "hint", wrap=True))
-            words = query.casefold().split()
-            for m in results:
-                card = MessageCard(self.core, m, words, show_channel=not here)
+            self.col.addWidget(label("Не удалось прочитать историю. " + reason, "hint", wrap=True))
+            self.col.addStretch()
+
+    def _display(self, rows):
+        if not self.job or self.sender() is not self.job:
+            return
+        self.count.setText(str(self.offset+min(len(rows), 24)) + ("+" if len(rows) > 24 else ""))
+        if not rows:
+            self.col.addWidget(label("Ничего не найдено. Измените запрос или фильтры.", "hint", wrap=True))
+        if self.gallery.isChecked():
+            grid = QGridLayout()
+            grid.setSpacing(7)
+            self.col.addLayout(grid)
+        for i, (msg, meta) in enumerate(rows[:24]):
+            if not self.core.channel(msg["ch"]):
+                continue
+            if meta:
+                grid.addWidget(self._file(msg, meta), i//2, i%2)
+            else:
+                card = MessageCard(self.core, msg, self.words, show_channel=self.group.checkedId() != 1)
                 card.clicked.connect(self.open_message.emit)
-                col.addWidget(card)
-        col.addStretch(1)
-        self.scroll.setWidget(body)
+                self.col.addWidget(card)
+        nav = QHBoxLayout()
+        if self.offset:
+            nav.addWidget(button("Назад", "secondary", lambda: self._page(-24)))
+        if len(rows) > 24:
+            nav.addWidget(button("Далее", "secondary", lambda: self._page(24)))
+        self.col.addLayout(nav)
+        self.col.addStretch()
+        self.col.parentWidget().adjustSize()
+
+    def _page(self, delta):
+        self.offset = max(0, self.offset + delta)
+        self._query()
+
+    def _file(self, msg, meta):
+        frame = QWidget()
+        col = QVBoxLayout(frame)
+        col.setSpacing(3)
+        col.setContentsMargins(0, 0, 0, 5)
+        b = QToolButton()
+        b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        b.setFixedHeight(T.px(90))
+        b.setCursor(Qt.PointingHandCursor)
+        b.setStyleSheet(f"QToolButton {{background:{T.c['main']};border-radius:8px;}}"
+                        f"QToolButton:hover {{border:2px solid {T.c['accent']};}}")
+        b.setToolTip(meta["name"] + " · " + human_size(meta["size"]) + " · " + when(msg["ts"]))
+        b.setAccessibleName(meta["name"])
+        kind = finder.attachment_kind(meta)
+        b.setIcon(icons.icon({"video":"play", "audio":"music"}.get(kind, "folder"), T.c["icon"], 32))
+        b.setIconSize(QSize(32,32))
+        b.clicked.connect(lambda: self._open_file(msg, meta))
+        col.addWidget(b)
+        self.thumbs.setdefault(meta["id"], []).append(b)
+        link = button("", "link", lambda: self.open_message.emit(msg["ch"], msg["id"]))
+        link.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        link.setText(link.fontMetrics().elidedText(meta["name"], Qt.ElideMiddle, T.px(116)))
+        link.setToolTip("К сообщению · " + self.core.name_of(msg["author"]))
+        col.addWidget(link)
+        return frame
+
+    def _thumbnail(self, fid, image):
+        if self.job and self.sender() is self.job:
+            for b in self.thumbs.get(fid, []):
+                b.setIconSize(QSize(T.px(135), T.px(84)))
+                b.setIcon(QIcon(QPixmap.fromImage(image)))
+
+    def _open_file(self, msg, meta):
+        from . import media
+        from .message import open_file
+        if not self.core.channel(msg["ch"]) or msg["id"] in self.core.store_for(msg["ch"]).deleted:
+            return
+        if media.is_media(meta):
+            media.open_viewer(self.window(), self.core, msg, meta)
+        elif self.core.file_path(meta["id"]):
+            open_file(self.core, meta, save=True)
+        else:
+            self.open_message.emit(msg["ch"], msg["id"])

@@ -1,8 +1,8 @@
 """Full-window settings (Discord style): categories on the left, the page on the right."""
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea,
+from PySide6.QtGui import QColor, QImageReader, QPainter, QPen
+from PySide6.QtWidgets import (QColorDialog, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea,
                                QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget)
 
 from .. import system
@@ -261,6 +261,21 @@ class SettingsView(QWidget):
         row.addLayout(pic_row)
         row.setAlignment(pic_row, Qt.AlignBottom)
         c.addLayout(row)
+        from .widgets import DECORATIONS
+        trim = QComboBox()
+        trim.addItem("Без рамки", "")
+        for value, (title, first, last) in DECORATIONS.items():
+            trim.addItem(title, value)
+        trim.setCurrentIndex(max(0, trim.findData(self.s.get("decoration", ""))))
+        def preview_trim():
+            self.p_avatar.decoration = trim.currentData()
+            self.p_avatar.update()
+        trim.currentIndexChanged.connect(preview_trim)
+        style = QHBoxLayout()
+        style.setContentsMargins(18, 8, 18, 0)
+        style.addWidget(label("Рамка аватара", "hint"))
+        style.addWidget(trim, 1)
+        c.addLayout(style)
 
         def choose_picture():
             path, _ = QFileDialog.getOpenFileName(self, "Картинка для аватара", "",
@@ -363,6 +378,7 @@ class SettingsView(QWidget):
             if not n:
                 self.win.toast("Имя не может быть пустым", "error")
                 return
+            self.s["decoration"] = trim.currentData()
             self.s["custom_status"] = status.text().strip()
             self.s["game_exes"] = games.text().strip()
             self.core.set_profile(n, self._color)
@@ -390,6 +406,52 @@ class SettingsView(QWidget):
             row.addWidget(d)
         row.addStretch(1)
         v.addLayout(row)
+        v.addWidget(section("Свои цвета", "Фон и панели сохраняются для каждой темы. Яркость фона ограничена для читаемости текста."))
+        def choose_color(key):
+            picked = QColorDialog.getColor(QColor(T.c[key]), self, "Выберите цвет")
+            if not picked.isValid():
+                return
+            if key == "accent":
+                self._set("accent", picked.name(), True)
+                return
+            colors = dict(self.s.get("custom_colors", {}))
+            colors[T.name] = {**colors.get(T.name, {}), key: picked.name()}
+            self._set("custom_colors", colors, True)
+        def reset():
+            colors = dict(self.s.get("custom_colors", {}))
+            colors.pop(T.name, None)
+            self.s["accent"] = ACCENTS[0]
+            self._set("custom_colors", colors, True)
+        row = FlowLayout(spacing=8)
+        for key, title in (("accent","Акцент"), ("main","Чат"), ("side","Панели"), ("rail","Комнаты")):
+            swatch = button(title, "secondary", lambda checked=False, k=key: choose_color(k))
+            swatch.setStyleSheet(f"QPushButton {{border-bottom: 4px solid {T.c[key]};}}")
+            row.addWidget(swatch)
+        row.addWidget(button("Сбросить", "link", reset))
+        v.addLayout(row)
+        v.addWidget(section("Фон переписки", "Изображение видно только вам. Файл остаётся на вашем компьютере."))
+        def background():
+            path, _ = QFileDialog.getOpenFileName(self, "Фон переписки", "", "Изображения (*.png *.jpg *.jpeg *.webp *.bmp)")
+            if path:
+                if not QImageReader(path).canRead():
+                    self.win.toast("Не удалось открыть изображение", "error")
+                    return
+                self._set("chat_background", path, True)
+        row = QHBoxLayout()
+        row.addWidget(button("Выбрать изображение", "secondary", background))
+        if self.s.get("chat_background"):
+            row.addWidget(button("Убрать", "link", lambda: self._set("chat_background", "", True)))
+        row.addStretch()
+        v.addLayout(row)
+        if self.s.get("chat_background"):
+            alpha = QSlider(Qt.Horizontal)
+            alpha.setRange(5, 65)
+            alpha.setValue(self.s["chat_opacity"])
+            amount = label(f"Видимость фона · {alpha.value()} %", "hint")
+            alpha.valueChanged.connect(lambda n: amount.setText(f"Видимость фона · {n} %"))
+            alpha.sliderReleased.connect(lambda: self._set("chat_opacity", alpha.value(), True))
+            v.addWidget(amount)
+            v.addWidget(alpha)
         v.addWidget(section("Масштаб текста", f"Сейчас {self.s['font_scale']}%"))
         slider = QSlider(Qt.Horizontal)
         slider.setRange(80, 130)
@@ -401,12 +463,14 @@ class SettingsView(QWidget):
 
     def page_notifications(self, v):
         v.addWidget(label("Уведомления", "h2"))
+        v.addWidget(section("Центр уведомлений", "Откройте колокольчик над каналами или нажмите Ctrl+I, "
+                            "чтобы посмотреть ответы, упоминания и пропущенные звонки или поставить "
+                            "оповещения на паузу. Для отдельного канала нажмите на него правой кнопкой мыши."))
         v.addWidget(section("Сообщения"))
         v.addWidget(switch_row("Уведомления Windows", "Всплывающее уведомление, когда окно свёрнуто "
                                "или открыт другой канал.", self.s["notify"],
                                lambda on: self._set("notify", on)))
-        v.addWidget(switch_row("Только упоминания", "Уведомлять, только если вас упомянули через @имя "
-                               "или @все.", self.s["notify_mentions_only"],
+        v.addWidget(switch_row("Только упоминания", "Оставить упоминания, ответы вам и личные сообщения.", self.s["notify_mentions_only"],
                                lambda on: self._set("notify_mentions_only", on)))
         v.addWidget(section("Звуки"))
         v.addWidget(switch_row("Звуковые эффекты", "Вход и выход из голосового канала, выключение "

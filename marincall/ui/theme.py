@@ -86,8 +86,31 @@ class Theme:
             name = "light" if windows_prefers_light() else "dark"
         self.name = name if name in THEMES else "dark"
         c = dict(THEMES[self.name])
+        custom = settings.get("custom_colors", {}).get(self.name, {})
+        for key in ("side", "main", "rail"):
+            value = QColor(custom.get(key, ""))
+            if value.isValid():
+                # Keep the active theme's text legible even with saturated colour choices.
+                r, g, b, _ = value.getRgb()
+                lightness = (r*299 + g*587 + b*114)/1000
+                if self.name == "light" and lightness < 202:
+                    c[key] = mix(value.name(), "#ffffff", (202-lightness)/(255-lightness))
+                elif self.name != "light" and lightness > 66:
+                    c[key] = mix(value.name(), "#000000", 1-66/lightness)
+                else:
+                    c[key] = value.name()
+        if custom:
+            for k, t in (("msg_hover", .06), ("hover", .09), ("active", .15),
+                         ("divider", .14), ("input", .08)):
+                c[k] = mix(c["main" if k == "msg_hover" else "side"], c["header"], t)
         accent = settings["accent"]
-        c.update(accent=accent, accent_hover=shade(accent, 0.85),
+        def linear(x):
+            return x/12.92 if x <= .04045 else ((x + .055)/1.055)**2.4
+        r, g, b, _ = QColor(accent).getRgbF()
+        bright = .2126*linear(r) + .7152*linear(g) + .0722*linear(b) > .18
+        c.update(accent=accent, on_accent="#10131b" if bright else "#ffffff",
+                 accent_hover=mix(accent, "#ffffff" if bright else "#000000", .13),
+                 accent_down=mix(accent, "#ffffff" if bright else "#000000", .25),
                  accent_soft=mix(c["main"], accent, 0.18),
                  green="#087951" if self.name == "light" else "#35c894", red="#d33e59" if self.name == "light" else "#f1536a", yellow=YELLOW, white="#ffffff",
                  link="#006ce7" if self.name == "light" else "#00a8fc")
@@ -156,7 +179,7 @@ def stylesheet(arrow=""):
     #Members {{ background: {c['side']}; }}
     #ChatHeader {{ background: {c['main']}; border-bottom: 1px solid {c['border']}; }}
     #Banner {{ background: {c['accent']}; }}
-    #Banner QLabel {{ color: white; }}
+    #Banner QLabel {{ color: {c['on_accent']}; }}
 
     QScrollArea {{ border: none; background: transparent; }}
     QScrollArea > QWidget > QWidget {{ background: transparent; }}
@@ -175,7 +198,7 @@ def stylesheet(arrow=""):
 
     QLineEdit, QPlainTextEdit, QTextEdit {{
         background: {c['input']}; color: {c['text']}; border: 1px solid transparent; border-radius: 9px;
-        padding: 8px 10px; selection-background-color: {c['accent']}; selection-color: white; }}
+        padding: 8px 10px; selection-background-color: {c['accent']}; selection-color: {c['on_accent']}; }}
     QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{ border-color: {c['accent']}; }}
     #Composer QPlainTextEdit {{ background: transparent; padding: 10px 2px; }}
     #ComposerBox {{ background: {c['input']}; border-radius: 14px; border: 1px solid {c['divider']}; }}
@@ -187,20 +210,20 @@ def stylesheet(arrow=""):
                             border: none; width: 34px; }}
     {arrow_rule}
     QComboBox QAbstractItemView {{ background: {c['float']}; color: {c['text']}; border: none;
-        padding: 4px; selection-background-color: {c['accent']}; selection-color: white;
+        padding: 4px; selection-background-color: {c['accent']}; selection-color: {c['on_accent']};
         outline: none; }}
 
-    QPushButton {{ background: {c['accent']}; color: white; border: 1px solid transparent; border-radius: 9px;
+    QPushButton {{ background: {c['accent']}; color: {c['on_accent']}; border: 1px solid transparent; border-radius: 9px;
                    padding: 8px 16px; font-weight: 600; }}
     QPushButton:hover {{ background: {c['accent_hover']}; }}
     QPushButton:focus {{ border-color: {c['header']}; }}
-    QPushButton:pressed {{ background: {shade(c['accent'], 0.72)}; }}
+    QPushButton:pressed {{ background: {c['accent_down']}; }}
     QPushButton:disabled {{ background: {c['active']}; color: {c['muted']}; }}
     QPushButton[kind="secondary"] {{ background: {c['active']}; color: {c['header']}; }}
     QPushButton[kind="secondary"]:hover {{ background: {shade(c['active'], 1.15) if not T.light else '#c9ccd1'}; }}
-    QPushButton[kind="danger"] {{ background: {c['red']}; }}
+    QPushButton[kind="danger"] {{ background: {c['red']}; color: white; }}
     QPushButton[kind="danger"]:hover {{ background: {shade(c['red'], 0.85)}; }}
-    QPushButton[kind="success"] {{ background: {c['green']}; }}
+    QPushButton[kind="success"] {{ background: {c['green']}; color: white; }}
     QPushButton[kind="success"]:hover {{ background: {shade(c['green'], 0.85)}; }}
     QPushButton[kind="link"] {{ background: transparent; color: {c['text']}; font-weight: 500;
                                 padding: 6px 8px; }}
@@ -211,7 +234,7 @@ def stylesheet(arrow=""):
 
     QMenu {{ background: {c['float']}; border: 1px solid {c['divider']}; border-radius: 10px; padding: 6px; }}
     QMenu::item {{ padding: 7px 26px 7px 10px; border-radius: 3px; color: {c['text']}; }}
-    QMenu::item:selected {{ background: {c['accent']}; color: white; }}
+    QMenu::item:selected {{ background: {c['accent']}; color: {c['on_accent']}; }}
     QMenu::item[danger="true"] {{ color: {c['red']}; }}
     QMenu::separator {{ height: 1px; background: {c['divider']}; margin: 4px 6px; }}
 

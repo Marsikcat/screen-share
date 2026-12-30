@@ -43,6 +43,13 @@ def test_separate_quality_workers():
         assert fast.total and second.outs["slow"].total
         assert sender.outs["fast"] is fast and not fast.closed
         assert sender.quality.level == 0
+        sender.set_paused(True)
+        assert sender.paused and second.paused
+        assert sender._video_source()["kind"] == second._video_source()["kind"] == "pause"
+        sender.switch({"kind": "camera_test"}, "")
+        assert not sender.paused and not second.paused and second.proc is proc
+        assert sender.outs["fast"] is fast and not fast.closed
+        assert second.source["kind"] == "camera_test"
         sender.change_audio("", [])
         assert second.audio == ""
         sender.caps["fast"] = 2

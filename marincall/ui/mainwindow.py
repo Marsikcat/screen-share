@@ -47,6 +47,7 @@ class MainWindow(QMainWindow):
         self.core, self.app, self.s = core, app, core.s
         self.book = core.book
         self.call_box = None
+        self.picking_source = False
         self.notice_room = None
         self.quitting = False
         self.current = None
@@ -103,6 +104,7 @@ class MainWindow(QMainWindow):
             (("Ctrl+/", "Ctrl+."), self.show_shortcuts),
             (("F", "А"), self._stream_fullscreen),
             (("Ctrl+F", "Ctrl+А"), self.show_search),
+            (("Ctrl+I", "Ctrl+Ш"), self.show_inbox),
         ):
             sc = QShortcut(self)
             sc.setKeys([QKeySequence(k) for k in keys])
@@ -166,8 +168,10 @@ class MainWindow(QMainWindow):
             self.open_channel("call:" + core.call["id"])
             return
         self.call_box = CallBox(self, core)
+        if core.call["phase"] == "incoming" and core.snoozed() and not self.isActiveWindow():
+            return  # the call is still answerable from the tray or by returning to the app
         self.call_box.show()
-        if core.call["phase"] == "incoming" and self.tray and self.s["notify"] and not self.isActiveWindow():
+        if core.call["phase"] == "incoming" and not core.snoozed() and self.tray and self.s["notify"] and not self.isActiveWindow():
             self.tray.showMessage("Входящий звонок", core.name_of(core.call["uid"]), app_icon(), 10000)
 
     # ── layout ──────────────────────────────────────────────────────
@@ -182,6 +186,7 @@ class MainWindow(QMainWindow):
         self.sidebar.open_settings.connect(self.open_settings)
         self.sidebar.stream_requested.connect(self.pick_stream)
         center = QWidget()
+        center.setMinimumWidth(1)
         v = QVBoxLayout(center)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
@@ -205,6 +210,7 @@ class MainWindow(QMainWindow):
         v.addWidget(self.return_call)
         self._audio_strip()
         self.views = QStackedWidget()
+        self.views.setMinimumWidth(1)
         self.chat = ChatView(self.core)
         self.chat.members_toggled.connect(self._toggle_members)
         self.chat.search_requested.connect(self.show_search)
@@ -226,7 +232,8 @@ class MainWindow(QMainWindow):
         self.search.hide()
         if self.book:
             from .social import Friends, Rail
-            h.addWidget(Rail(self))
+            self.rail = Rail(self)
+            h.addWidget(self.rail)
             if self.core.direct:
                 self.friends = Friends(self)
                 self.views.addWidget(self.friends)
@@ -320,6 +327,8 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "search"):
             return
         narrow = self.width() < T.px(1040)
+        if self.book:
+            self.rail.setVisible(self.search.isHidden() or self.width() >= T.px(860))
         self.members.setVisible(not narrow and self.search.isHidden() and self.current != "friends"
                                 and self.s.get("show_members", True))
         self.chat.members_button.setChecked(not self.members.isHidden())
@@ -343,6 +352,12 @@ class MainWindow(QMainWindow):
         if uid:
             self.open_dm(uid)
 
+    def show_inbox(self):
+        from .inbox import Inbox
+        popup = Inbox(self)
+        popup.exec()
+        popup.deleteLater()
+
     def show_search(self):
         if self.stack.currentWidget() is not self.root:
             return
@@ -364,6 +379,8 @@ class MainWindow(QMainWindow):
     def _toggle_members(self):
         vis = not self.members.isVisible()
         self.search.hide()
+        if self.book:
+            self.rail.show()
         self.sidebar.setVisible(not vis or self.width() >= T.px(1040))
         self.members.setVisible(vis)
         self.chat.members_button.setChecked(vis)
@@ -378,6 +395,8 @@ class MainWindow(QMainWindow):
 
     def on_hotkey(self, action):
         core = self.core
+        if self.picking_source and action in ("pause_stream", "toggle_stream"):
+            return
         if action == "toggle_mute":
             core.toggle_mute()
         elif action == "toggle_deafen":
@@ -389,6 +408,8 @@ class MainWindow(QMainWindow):
             cid = cid or next((c["id"] for c in core.store.channel_list("voice")), None)
             if cid:
                 core.join_voice(cid)
+        elif action == "pause_stream":
+            self._voice_owner().pause_stream()
         elif action == "toggle_stream":
             if self._voice_owner() is not core:
                 self._back_to_call()
@@ -529,9 +550,25 @@ class MainWindow(QMainWindow):
         if not self.core.my_voice:
             self.toast("Сначала зайдите в голосовой канал", "error")
             return
-        picker = SourcePicker(self.core, self)
-        if picker.exec() and picker.source:
-            self.core.start_stream(picker.source)
+        core = self.core
+        switching = core.sender.running
+        paused = core.sender.paused
+        if switching and not paused:
+            core.pause_stream(True)
+        self.picking_source = True
+        try:
+            picker = SourcePicker(core, self)
+            accepted = picker.exec() and picker.source
+            picker.deleteLater()
+        finally:
+            self.picking_source = False
+        if switching:
+            if accepted:
+                core.switch_stream(picker.source)
+            elif not paused and core.sender.running:
+                core.pause_stream(False)
+        elif accepted and core.my_voice:
+            core.start_stream(picker.source)
 
     def launch_classic(self):
         cmd = classic_command()
@@ -675,6 +712,8 @@ class MainWindow(QMainWindow):
     def changeEvent(self, e):
         if e.type() in (e.Type.ActivationChange, e.Type.WindowStateChange):
             QTimer.singleShot(0, self.update_previews)
+        if e.type() == e.Type.ActivationChange and self.isActiveWindow() and self.call_box and self.call_box.isHidden():
+            self.call_box.show()
         if e.type() == e.Type.ActivationChange and self.isActiveWindow() and self.current:
             ch = self.core.channel(self.current)
             if ch and ch["kind"] in ("text", "dm"):

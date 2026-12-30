@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QFrame, QGridLa
 from .. import appaudio, stream
 from . import icons, theme
 from .theme import T, mix
-from .widgets import Avatar, button, label
+from .widgets import Avatar, IconButton, button, label
 from .shareaudio import AudioPicker, change_audio
 
 SMALL = (200, 112)              # participant tiles under the stream you watch
@@ -88,7 +88,11 @@ class Tile(QFrame):
         lay.setContentsMargins(8, 6, 8, 6) if small else lay.setContentsMargins(12, 10, 12, 10)
         top = QHBoxLayout()
         if st.get("streaming"):
-            top.addWidget(_live_badge(7 if small else 8))
+            live = _live_badge(7 if small else 8)
+            if (self.core.sender.paused if uid == self.core.me else st.get("share_paused")):
+                live.setText("ПАУЗА")
+                live.setStyleSheet(BADGE + "font-weight: 700;")
+            top.addWidget(live)
         top.addStretch(1)
         if mode == "watch":
             self.stats = QLabel()
@@ -185,7 +189,8 @@ class Tile(QFrame):
             rate = self.core.sender.bitrate()
             names = self.core.watcher_names()
             who = f"смотрят: {names}" if names else "никто не смотрит"
-            caption = f"{who} · {rate:.1f} Мбит/с".replace(".", ",")
+            caption = ("Показ на паузе · " + who if self.core.sender.paused else
+                       f"{who} · {rate:.1f} Мбит/с".replace(".", ","))
             self.stats.setText(self.stats.fontMetrics().elidedText(caption, Qt.ElideMiddle, max(120, self.width() - 52)))
             self.stats.setToolTip(caption)
 
@@ -213,6 +218,11 @@ class Tile(QFrame):
         p.setBrush(QColor("#000000" if watching else mix(self.m["color"], T.c["rail"], 0.55)))
         p.setPen(QPen(QColor(T.c["green"]), 3) if self.speaking and not watching else Qt.NoPen)
         p.drawRoundedRect(r, 10, 10)
+        if not watching and self.uid == self.core.me and self.core.sender.running and self.core.sender.paused:
+            p.setBrush(QColor("#121d2b"))
+            p.setPen(Qt.NoPen)
+            p.drawRoundedRect(r, 10, 10)
+            return
         if not watching and self.cam is not None and not self.cam.isNull() and self.preview is None:
             path = QPainterPath()
             path.addRoundedRect(r, 10, 10)
@@ -468,6 +478,7 @@ class VoiceView(QWidget):
         h.setContentsMargins(16, 0, 16, 0)
         self.channel_icon = QLabel()
         self.title = QLabel()
+        self.title.setMinimumWidth(1)
         self.title.setStyleSheet(f"color: {T.c['header']}; font-weight: 700; font-size: {T.px(11)}pt;")
         h.addWidget(self.channel_icon)
         h.addWidget(self.title)
@@ -476,6 +487,12 @@ class VoiceView(QWidget):
         h.addWidget(self.connection)
         self.audio_btn = button("Звук эфира", "secondary", lambda: change_audio(self, core.sender))
         h.addWidget(self.audio_btn)
+        self.source_btn = IconButton("screen", "Сменить окно или экран")
+        self.source_btn.clicked.connect(lambda: self.stream_requested.emit())
+        h.addWidget(self.source_btn)
+        self.pause_btn = IconButton("pause", "Приостановить показ и звук эфира")
+        self.pause_btn.clicked.connect(lambda: core.pause_stream())
+        h.addWidget(self.pause_btn)
         self.sound_note = QLabel()
         self.sound_note.setStyleSheet(f"color: {T.c['text']}; background: {T.c['side']}; border-radius: 10px;"
                                       f"padding: 3px 10px;")
@@ -585,6 +602,7 @@ class VoiceView(QWidget):
         self.channel_icon.setPixmap(icons.pixmap("lock" if ch.get("members") else "volume", T.c["muted"], 22))
         self.channel_icon.setToolTip("Приватный канал" if ch.get("members") else "")
         self.title.setText(ch["name"])
+        self.title.setToolTip(ch["name"])
         _clear(self.grid)
         self.tiles, self.big = {}, None
         joined = self.core.my_voice == self.cid
@@ -639,7 +657,18 @@ class VoiceView(QWidget):
             self._size_tiles()
             self.grid.addStretch(1)
         self.controls.setVisible(joined)
-        self.audio_btn.setVisible(joined and self.core.sender.running)
+        for b in (self.audio_btn, self.source_btn, self.pause_btn):
+            b.setVisible(joined and self.core.sender.running)
+        paused = self.core.sender.paused
+        self.pause_btn.set_icon("play" if paused else "pause")
+        self.pause_btn.setToolTip("Продолжить показ" if paused else "Приостановить показ и звук эфира")
+        self.audio_btn.setEnabled(not paused)
+        if paused or not self.core.sender.running:
+            self.preview = None
+            if tile := self.tiles.get(self.core.me):
+                tile.set_preview(None)
+                if paused and tile.stats is not None:
+                    tile.stats.setText("Показ на паузе")
         self._compact()
         self._update_stats()
         s = self.core.s
@@ -835,6 +864,8 @@ class VoiceView(QWidget):
             t.set_speaking(on and not self.core.member(uid)["state"].get("muted"))
 
     def _on_preview(self, image):
+        if self.core.sender.paused or not self.core.sender.running:
+            return
         self.preview = QPixmap.fromImage(image)
         tile = self.tiles.get(self.core.me)
         if tile:
@@ -889,13 +920,16 @@ class SourcePicker(QDialog):
         self.setWindowTitle("Демонстрация экрана")
         self.setMinimumSize(590, 490)
         self.resize(650, 574)
-        self.apps = []
+        self.switching = core.sender.running
+        self.apps = list(core.sender.apps) if self.switching and core.sender.audio == stream.APPS_AUDIO else []
         self.setStyleSheet(f"QDialog {{ background: {T.c['main']}; }}")
         v = QVBoxLayout(self)
         v.setContentsMargins(24, 20, 24, 20)
         v.setSpacing(12)
         v.addWidget(label("Демонстрация экрана", "h2"))
-        v.addWidget(label("Смотреть смогут участники вашего голосового канала.", "muted", wrap=True))
+        hint = ("Показ и звук эфира на паузе. Выберите новый источник для всех зрителей."
+                if self.switching else "Смотреть смогут участники вашего голосового канала.")
+        v.addWidget(label(hint, "muted", wrap=True))
         tabs = QHBoxLayout()
         self.tab_group = QButtonGroup(self)
         self.pages = QStackedWidget()
@@ -988,7 +1022,8 @@ class SourcePicker(QDialog):
         self.audio.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         for text, value in stream.audio_choices():
             self.audio.addItem(text, value)
-        preferred = core.s["stream_audio"]
+        self.quality.setEnabled(not self.switching)
+        preferred = core.sender.audio if self.switching else core.s["stream_audio"]
         self._use_window_audio = preferred == stream.APP_AUDIO
         if self._use_window_audio:
             preferred = stream.APPS_AUDIO
@@ -999,7 +1034,7 @@ class SourcePicker(QDialog):
         opts.addWidget(label("ЗВУК ТРАНСЛЯЦИИ", "caption"), 0, 1)
         opts.addWidget(self.quality, 1, 0)
         opts.addWidget(self.audio, 1, 1)
-        self.pick_apps = button("Выбрать", "secondary", self._pick_apps)
+        self.pick_apps = button(f"Выбрано {len(self.apps)}" if self.apps else "Выбрать", "secondary", self._pick_apps)
         opts.addWidget(self.pick_apps, 1, 2)
         self.window_level = QWidget()
         levels = QHBoxLayout(self.window_level)
@@ -1007,9 +1042,10 @@ class SourcePicker(QDialog):
         levels.addWidget(label("Громкость окна"))
         self.level = QSlider(Qt.Horizontal)
         self.level.setRange(0, 200)
-        self.level.setValue(100)
+        current = core.sender.apps if self.switching and self._use_window_audio else []
+        self.level.setValue(current[0].get("volume", 100) if current else 100)
         self.level.setAccessibleName("Громкость окна для зрителей")
-        pct = label("100 %")
+        pct = label(f"{self.level.value()} %")
         pct.setMinimumWidth(55)
         self.level.valueChanged.connect(lambda value: pct.setText(f"{value} %"))
         levels.addWidget(self.level, 1)
@@ -1024,7 +1060,7 @@ class SourcePicker(QDialog):
         row = QHBoxLayout()
         row.addStretch(1)
         row.addWidget(button("Отмена", "link", self.reject))
-        go = button("Начать трансляцию", None, self._accept)
+        go = button("Показать выбранный источник" if self.switching else "Начать трансляцию", None, self._accept)
         go.setMinimumHeight(38)
         row.addWidget(go)
         v.addLayout(row)

@@ -92,7 +92,11 @@ class Calls:
             return
         if action == "invite":
             now = time.monotonic()
-            busy = self.call or self.do_not_disturb() or (self.book and any(c.call for c in self.book.all.values()))
+            busy = self.call or self.do_not_disturb() or (
+                self.book and any(c.call for c in self.book.all.values()))
+            if busy and now - self._rings.get(uid, -100) >= 10:
+                self._rings[uid] = now
+                self.record_notice("call", uid, nonce)
             if busy or now - self._rings.get(uid, -100) < 10:
                 self.mesh.send(uid, {"t": "call", "id": nonce, "action": "busy"})
                 return
@@ -119,9 +123,11 @@ class Calls:
         self.join_voice("call:" + self.call["id"])
         self._call_changed()
 
-    def end_call(self, notify=True):
+    def end_call(self, notify=True, missed=False):
         if not self.call:
             return
+        if self.call["phase"] == "incoming" and (missed or not notify):
+            self.record_notice("call", self.call["uid"], self.call["id"])
         if notify:
             self._signal_call("end")
         was_active = self.call["phase"] == "active"
@@ -137,12 +143,13 @@ class Calls:
         elif self.call and self.call["phase"] != "active":
             now = time.monotonic()
             if now - self.call["since"] >= 40:
-                self.end_call()
+                self.end_call(missed=True)
                 self.toast.emit("Нет ответа", "info")
             elif now >= self.call["next"]:
                 self.call["next"] = now + 3
                 target = self.book.active if self.book else self
-                target.voice.play("ring" if self.call["phase"] == "incoming" else "dial")
+                if self.call["phase"] != "incoming" or not self.snoozed():
+                    target.voice.play("ring" if self.call["phase"] == "incoming" else "dial")
 
     def in_call_with(self, uid):
         return bool(self.call and self.call["phase"] == "active" and self.call["uid"] == uid)
@@ -151,5 +158,5 @@ class Calls:
         state = self._my_state()
         if (self.my_voice and self.my_voice.startswith("call:") and (self.reconnecting or not self.in_call_with(uid))
                 or self._private_voice() and not self.store.accessible(self.my_voice, uid)):
-            state.update(voice=None, speaking=False, camera=False, streaming=False)
+            state.update(voice=None, speaking=False, camera=False, streaming=False, share_paused=False)
         return state

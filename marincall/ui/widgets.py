@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import (Property, QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF,
                             QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import QBrush, QColor, QFont, QImageReader, QPainter, QPainterPath, QPixmap, QTransform
+from PySide6.QtGui import QBrush, QColor, QConicalGradient, QFont, QImageReader, QPainter, QPainterPath, QPixmap, QTransform
 from PySide6.QtWidgets import (QAbstractButton, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
                                QLabel, QLayout, QPushButton, QSizePolicy, QToolButton, QWidget)
 
@@ -117,6 +117,14 @@ def prepare_avatar(path, px=256):
     return prepare(path, px=px)
 
 
+DECORATIONS = {
+    "aurora": ("Сияние", "#28eac2", "#9955ff"),
+    "sunset": ("Закат", "#ffcb53", "#ff427e"),
+    "polar": ("Полярная звезда", "#64bcff", "#f0fdff"),
+    "orchid": ("Орхидея", "#ff8ae8", "#7048ff"),
+}
+
+
 class Avatar(QWidget):
     """Picture (or coloured circle with an initial), optional speaking ring and presence dot."""
 
@@ -124,6 +132,7 @@ class Avatar(QWidget):
         super().__init__(parent)
         self._name, self._color, self._size = name, color, size
         self._image = image
+        self.decoration = ""
         self._anim = None
         self.speaking = False
         self.status = None      # None | "online" | "offline"
@@ -134,7 +143,9 @@ class Avatar(QWidget):
 
     @classmethod
     def of(cls, member, size):
-        return cls(member["name"], member["color"], size, image=member.get("avatar"))
+        widget = cls(member["name"], member["color"], size, image=member.get("avatar"))
+        widget.decoration = member.get("decoration", "")
+        return widget
 
     def set(self, name=None, color=None, image=_KEEP):
         if name is not None:
@@ -199,6 +210,20 @@ class Avatar(QWidget):
             dot = QRectF(c - d / 2, c - d / 2, d, d)
             hole = QPainterPath()
             hole.addEllipse(dot.adjusted(-gap, -gap, gap, gap))
+        if self.decoration in DECORATIONS and not self.speaking:
+            _, a, b = DECORATIONS[self.decoration]
+            grad = QConicalGradient(rect.center(), 45)
+            for i, col in enumerate([a,b,a,b,a]):
+                grad.setColorAt(i/4, QColor(col))
+            inset = pad - .4
+            border = QPainterPath()
+            border.addEllipse(rect.adjusted(-inset, -inset, inset, inset))
+            if self.decoration == "polar":
+                inner = QPainterPath()
+                inner.addEllipse(rect.adjusted(-1, -1, 1, 1))
+                border = border.subtracted(inner)
+            p.setBrush(grad)
+            p.drawPath(border.subtracted(hole) if hole else border)
         if self.speaking:
             w = max(2.0, s / 16)
             r = s / 2 + pad - w / 2 - 0.5

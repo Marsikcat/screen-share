@@ -12,7 +12,7 @@ from .store import UID_RE, display_name
 
 DIRECT = "contacts-v1"
 SCOPED = ("room", "room_secret", "known_peers", "last_channel", "last_voice", "read",
-          "drafts", "dm_seen", "dm_delivered")
+          "drafts", "dm_seen", "dm_delivered", "inbox", "channel_alerts")
 
 
 class RoomSettings(Settings):
@@ -91,6 +91,7 @@ class Rooms(QObject):
         self.all[settings.room_id()] = core
         core.room_changed.connect(self.changed)
         core.read_changed.connect(self.changed)
+        core.inbox_changed.connect(self.changed)
         core.message_added.connect(self._message)
         self.added.emit(core)
         if self.running:

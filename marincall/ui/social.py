@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineE
 from ..permissions import managed_secret
 from . import dialogs
 from .theme import T
-from .widgets import Avatar, button, label
+from .widgets import Avatar, IconButton, button, label
 
 
 def _clear(layout):
@@ -42,7 +42,7 @@ class Rail(QScrollArea):
 
     def refresh(self):
         _clear(self.col)
-        for core in self.book.all.values():
+        for core in self._ordered_rooms():
             name = core.room_name()
             key = "★" if core.direct else "".join(x[0] for x in name.split()[:2]).upper()
             active = core is self.book.active
@@ -51,8 +51,8 @@ class Rail(QScrollArea):
             tile.setToolTip(name)
             tile.setStyleSheet(f"QPushButton {{padding:0; border-radius:{14 if active else 22}px;"
                                f"background:{T.c['accent' if active else 'main']};"
-                               f"color:{'#fff' if active else T.c['text']};font-size:16px;font-weight:700;}}"
-                               f"QPushButton:hover {{background:{T.c['accent']};color:white;border-radius:14px;}}")
+                               f"color:{T.c['on_accent'] if active else T.c['text']};font-size:16px;font-weight:700;}}"
+                               f"QPushButton:hover {{background:{T.c['accent']};color:{T.c['on_accent']};border-radius:14px;}}")
             n = self.book.unread(core)
             if n:
                 badge = QLabel(str(n) if n < 100 else "99+", tile)
@@ -61,7 +61,7 @@ class Rail(QScrollArea):
                                     "font-weight:bold;padding:1px 4px;")
                 badge.adjustSize()
                 badge.move(44 - badge.width(), 44 - badge.height())
-            if not core.direct and len(self.book.all) > 2:
+            if not core.direct:
                 tile.setContextMenuPolicy(Qt.CustomContextMenu)
                 tile.customContextMenuRequested.connect(lambda p, c=core, w=tile: self.menu(c, w.mapToGlobal(p)))
             self.col.addWidget(tile, 0, Qt.AlignHCenter)
@@ -71,6 +71,82 @@ class Rail(QScrollArea):
         self.col.addWidget(add, 0, Qt.AlignHCenter)
         self.col.addStretch(1)
 
+    def _ordered_rooms(self):
+        groups = {}
+        saved = self.book.base.get("room_folders", {})
+        for rid, core in self.book.all.items():
+            group = "" if core.direct else saved.get(rid, "")
+            groups.setdefault(group, []).append(core)
+        yield from groups.pop("", [])
+        folded = self.book.base.get("folded_folders", [])
+        for name, members in sorted(groups.items(), key=lambda item: item[0].casefold()):
+            closed = name in folded
+            tile = IconButton("folder", name, 23, 42)
+            tile.setAccessibleName(name)
+            n = sum(self.book.unread(c) for c in members)
+            names = ", ".join(c.room_name() for c in members)
+            tile.setToolTip(f"{name} · {names}" + (f" · Новых {n}" if n else ""))
+            tile.fixed_color = T.c["link" if closed or n else "icon"]
+            tile.set_icon("folder")
+            tile.setContextMenuPolicy(Qt.CustomContextMenu)
+            tile.customContextMenuRequested.connect(lambda p, g=name, w=tile: self._folder_menu(g, w.mapToGlobal(p)))
+            tile.clicked.connect(lambda checked=False, g=name: self._fold(g))
+            self.col.addWidget(tile, 0, Qt.AlignCenter)
+            caption = label("", "hint")
+            caption.setTextFormat(Qt.PlainText)
+            caption.setFixedWidth(48)
+            caption.setAlignment(Qt.AlignCenter)
+            caption.setText(caption.fontMetrics().elidedText(name, Qt.ElideRight, 46))
+            caption.setToolTip(name)
+            self.col.addWidget(caption)
+            if not closed:
+                yield from members
+            elif self.book.active in members:
+                yield self.book.active
+
+    def _fold(self, name):
+        folded = set(self.book.base["folded_folders"])
+        folded.symmetric_difference_update([name])
+        self.book.base.set("folded_folders", sorted(folded))
+        self._queue_refresh()
+
+    def _folder_menu(self, name, pos):
+        menu = QMenu(self)
+        rename = menu.addAction("Переименовать папку")
+        remove = menu.addAction("Расформировать папку")
+        selected = menu.exec(pos)
+        if selected == rename:
+            target = dialogs.ask_text(self.win, "Переименовать папку", "Название", value=name)
+            if not target or target == name:
+                return
+        elif selected == remove:
+            target = ""
+        else:
+            return
+        mapping = self.book.base["room_folders"]
+        for rid, folder in list(mapping.items()):
+            if folder == name:
+                if target:
+                    mapping[rid] = target
+                else:
+                    mapping.pop(rid)
+        self._save_folders()
+
+    def _save_folders(self):
+        base = self.book.base
+        base["folded_folders"] = sorted(set(base["folded_folders"]) & set(base["room_folders"].values()))
+        base.save()
+        self._queue_refresh()
+
+    def assign_folder(self, core, folder):
+        mapping = self.book.base["room_folders"]
+        rid = core.s.room_id()
+        if folder:
+            mapping[rid] = folder
+        else:
+            mapping.pop(rid, None)
+        self._save_folders()
+
     def select(self, c):
         if self.book.active is c and c.direct:
             self.win.open_channel("friends")
@@ -79,8 +155,25 @@ class Rail(QScrollArea):
 
     def menu(self, core, pos):
         menu = QMenu(self)
+        mapping = self.book.base["room_folders"]
+        folders = menu.addMenu("Переместить в папку")
+        new = folders.addAction("Новая папка…")
+        selected = mapping.get(core.s.room_id(), "")
+        for folder in sorted(set(mapping.values()), key=str.casefold):
+            act = folders.addAction(folder)
+            act.setCheckable(True)
+            act.setChecked(folder == selected)
+            act.triggered.connect(lambda checked=False, g=folder: self.assign_folder(core, g))
+        if selected:
+            folders.addAction("Убрать из папки", lambda: self.assign_folder(core, ""))
         leave = menu.addAction("Отключить комнату")
-        if menu.exec(pos) == leave and dialogs.confirm(self.win, "Отключить комнату?",
+        leave.setEnabled(len(self.book.all) > 2)
+        action = menu.exec(pos)
+        if action == new:
+            name = dialogs.ask_text(self.win, "Новая папка", "Название", placeholder="Игры")
+            if name:
+                self.assign_folder(core, name)
+        elif action == leave and dialogs.confirm(self.win, "Отключить комнату?",
                 "История сохранится. Для повторного входа потребуется приглашение или название.", "Отключить"):
             self.book.leave(core)
 

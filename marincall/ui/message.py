@@ -266,7 +266,7 @@ class MessageWidget(QFrame):
         if not self.first or self.head is None:
             return
         member = self.core.member(self.msg["author"])
-        key = (member["name"], member["color"], member["avatar"])
+        key = (member["name"], member["color"], member["avatar"], member.get("decoration"))
         if key == self._author:
             return
         self._author = key
@@ -275,6 +275,7 @@ class MessageWidget(QFrame):
                           f"{richtext.html.escape(member['name'])}</span>&nbsp;&nbsp;"
                           f"<span style='color:{c['muted']}; font-size:{T.px(8)}pt'>"
                           f"{when(self.msg['ts'])}</span>")
+        self.avatar.decoration = member.get("decoration")
         self.avatar.set(member["name"], member["color"], member.get("avatar"))
 
     def _link(self, url):
@@ -531,7 +532,7 @@ class MessageWidget(QFrame):
         elif self._mention:
             color = mix(T.c["main"], T.c["yellow"], 0.16 if hover else 0.12)
         else:
-            color = T.c["msg_hover"] if hover else T.c["main"]
+            color = T.c["msg_hover"] if hover else ("transparent" if self.core.s.get("chat_background") else T.c["main"])
         pal.setColor(QPalette.Window, QColor(color))
         self.setPalette(pal)
         if self.time_lb:

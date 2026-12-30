@@ -360,6 +360,7 @@ def _worker_command(cfg):
 
 
 class StreamSender(QObject):
+    source_failed = Signal(str)
     stopped = Signal(str)       # "" when stopped on purpose, otherwise the error
     warning = Signal(str)       # started, but not quite as asked (e.g. without sound)
 
@@ -382,6 +383,8 @@ class StreamSender(QObject):
         self._listener = None
         self._control = threading.Lock()
         self.audio, self.apps, self.source = "", [], {}
+        self.paused = False
+        self.revision = 0
         self.quality, self.adaptive = Quality(), False
         self._err_tail = []
         self._bytes = 0             # for the live bitrate shown to the streamer
@@ -431,22 +434,53 @@ class StreamSender(QObject):
         for lane in self.lanes.values():
             lane.change_audio(self.audio, self.apps)
 
+    def _video_source(self):
+        if self.paused:
+            return {"kind": "pause", "revision": self.revision}
+        src = {k: v for k, v in self.source.items() if k not in ("apps", "window_volume", "label")}
+        if src.get("hwnd"):
+            src.pop("title", None)
+        return dict(src, revision=self.revision)
+
+    def switch(self, source, audio, paused=False):
+        if not self.running or self.header:
+            return
+        self.source = dict(source)
+        self._audio(audio, source.get("apps", []))
+        self.paused = paused
+        self.revision += 1
+        self._send_control()
+        for lane in list(self.lanes.values()):
+            lane.switch(dict(source, apps=self.apps), self.audio, paused)
+
+    def set_paused(self, paused):
+        if not self.running or self.header or self.paused == paused:
+            return
+        self.paused = paused
+        self.revision += 1
+        self._send_control()
+        for lane in list(self.lanes.values()):
+            lane.set_paused(paused)
+
     def _send_control(self):
         with self._control:
             conn = self._conn
             if conn and self.running:
                 try:
-                    msg = dict(audio=self.audio, apps=self.apps, level=self.quality.level)
+                    msg = dict(audio="" if self.paused else self.audio, apps=[] if self.paused else self.apps,
+                               source=self._video_source(), level=self.quality.level)
                     conn.sendall((json.dumps(msg) + "\n").encode())
                 except OSError:
                     self.warning.emit("Не удалось изменить параметры показа")
 
-    def start(self, source, quality, encoder="auto", audio="", codec="h264", adaptive=True, idle=True):
+    def start(self, source, quality, encoder="auto", audio="", codec="h264", adaptive=True, idle=True, paused=False):
         self.stop()
         q = quality if isinstance(quality, dict) else QUALITY.get(quality, QUALITY["1080p60"])
         self._preset = dict(q)
         self._encoder, self._codec, self._idle = encoder, codec, idle
         self.source = dict(source)
+        self.paused = paused
+        self.revision += 1
         self._audio(audio, source.get("apps", []))
         self.quality, self.adaptive = Quality(), adaptive and not self.header
         self.encoder_label = "Подготовка…"
@@ -454,8 +488,8 @@ class StreamSender(QObject):
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         listener.settimeout(20)
-        cfg = {"source": {k: v for k, v in source.items() if k != "apps"}, "fps": q["fps"], "height": q["h"], "kbps": q["kbps"],
-               "encoder": encoder, "codec": codec, "audio": self.audio, "apps": self.apps,
+        cfg = {"source": self._video_source(), "fps": q["fps"], "height": q["h"], "kbps": q["kbps"],
+               "encoder": encoder, "codec": codec, "audio": "" if paused else self.audio, "apps": [] if paused else self.apps,
                "control": True, "switchable": not self.header, "idle": idle,
                "port": listener.getsockname()[1], "parent_pid": os.getpid()}
         try:
@@ -535,11 +569,12 @@ class StreamSender(QObject):
             if tier not in self.lanes and time.monotonic() >= self._retry_lane.get(tier, 0):
                 # Share one encoder per tier, never allocate one worker per viewer.
                 lane = StreamSender(self.mesh)
+                lane.source_failed.connect(self.source_failed.emit)
                 q = self._preset
                 h, fps, rate = (720, 30, 2400) if tier == 1 else (360, 20, 750)
                 preset = dict(h=min(h, q["h"] or h), fps=min(fps, q["fps"]), kbps=min(rate, q["kbps"]))
                 if lane.start(dict(self.source, apps=self.apps), preset, self._encoder, self.audio,
-                              self._codec, False, self._idle):
+                              self._codec, False, self._idle, paused=self.paused):
                     self.lanes[tier] = lane
                 else:
                     self._retry_lane[tier] = time.monotonic() + 30
@@ -609,7 +644,9 @@ class StreamSender(QObject):
             line = raw.decode("utf-8", errors="replace").strip()
             if self.proc is not proc:
                 continue
-            if line.startswith("WARN "):
+            if line.startswith("PAUSE "):
+                self.source_failed.emit(line[6:])
+            elif line.startswith("WARN "):
                 self.warning.emit(line[5:])
             elif line.startswith("OK "):
                 self.encoder_label = line.split()[-1].upper().replace("_", " · ")

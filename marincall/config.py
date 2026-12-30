@@ -109,6 +109,9 @@ DEFAULTS = {
     "sounds": True,
     "notify": True,
     "notify_mentions_only": False,
+    "snooze_until": 0, "channel_alerts": {}, "inbox": [],
+    "room_folders": {}, "folded_folders": [], "decoration": "",
+    "chat_background": "", "chat_opacity": 24, "custom_colors": {},
     # hotkeys: action -> {"vk", "mods"} (see hotkeys.py)
     "hotkeys": None,
     "hotkeys_global": True,     # also when the window is not focused (games)

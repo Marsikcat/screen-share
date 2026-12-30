@@ -41,6 +41,87 @@ def clients(tmp_path, monkeypatch):
     return app, make("Алиса"), make("Борис")
 
 
+def test_activity_and_channel_controls(clients):
+    import time
+    _, left, right = clients
+    a, b = left.active, right.active
+    received = []
+    a.notify.connect(lambda *args: received.append(args))
+    original = a.store.create("msg", ch=GENERAL, text="Планы")
+    def incoming(text, live=True, reply=None):
+        msg = b.store.create("msg", ch=GENERAL, text=text, reply=reply)
+        a._on_event(a.store.add(msg), live)
+        return msg
+    a.s["notify_mentions_only"] = True
+    incoming("обычная запись")
+    assert not received
+    incoming("мой ответ", reply=original["id"])
+    assert len(received) == 1
+    assert a.s["inbox"][0]["kind"] == "reply"
+    a.s["channel_alerts"] = {GENERAL: ["silent", 0]}
+    incoming("@Алиса секрет")
+    assert len(received) == 1 and len(a.s["inbox"]) == 2
+    assert "секрет" not in repr(a.s["inbox"])
+    a.s["channel_alerts"] = {GENERAL: ["all", time.time()+3]}
+    incoming("сообщение")
+    assert len(received) == 1
+    a.s["channel_alerts"] = {GENERAL: ["all", time.time()-2]}
+    incoming("сообщение")
+    assert len(received) == 2
+    incoming("@Алиса пропущенное", live=False)
+    assert len(received) == 2 and len(a.s["inbox"]) == 3
+    a.s["snooze_until"] = time.time()+50
+    incoming("@Алиса запись")
+    assert len(received) == 2 and len(a.s["inbox"]) == 4
+    msg = incoming("@Алиса удаляемое")
+    deletion = b.store.create("del", target=msg["id"])
+    a._on_event(a.store.add(deletion), True)
+    assert not any(n["id"] == msg["id"] for n in a.s["inbox"])
+    other = left.enter("Вторая", "ba"*16)
+    assert not other.s["inbox"] and not other.s["channel_alerts"] and other.snoozed()
+
+
+def test_missed_calls(clients):
+    _, left, right = clients
+    a, b = left.active, right.active
+    a._ring(b.me, "1"*32, "incoming")
+    a.receive_call(b.me, dict(id="1"*32, action="end"))
+    assert [r["kind"] for r in a.s["inbox"]] == ["call"]
+    a._ring(b.me, "2"*32, "incoming")
+    a.end_call()  # explicitly rejected
+    assert len(a.s["inbox"]) == 1
+    a._ring(b.me, "3"*32, "incoming")
+    a.call["since"] -= 50
+    a.call_tick()
+    assert len(a.s["inbox"]) == 2
+    a._ring(b.me, "4"*32, "incoming")
+    a.call_disconnected(b.me)
+    assert len(a.s["inbox"]) == 3
+
+
+def test_search_snapshots_and_filters(clients):
+    from marincall.finder import snapshot, find
+    _, left, right = clients
+    a, b = left.active, right.active
+    st = a.store
+    first = st.create("msg", ch=GENERAL, text="Старое слово")
+    st.create("edit", target=first["id"], text="Новая фраза")
+    gone = st.create("msg", ch=GENERAL, text="Удалено")
+    st.create("del", target=gone["id"])
+    attachment = {"id":"a"*32, "name":"Игры.mp4", "type":"video/mp4", "size":1000}
+    movie = b.store.create("msg", ch=GENERAL, text="Фильм", files=[attachment])
+    st.add(movie)
+    rows = snapshot(a)
+    assert len(find(rows)) == 2 and not find(rows,"старое")
+    assert find(rows,"фраза",author=a.me)[0][0]["id"] == first["id"]
+    assert find(rows,"игры",author=b.me,kind="video",gallery=True)[0][1] == attachment
+    assert find(rows,kind="audio") == find(rows,kind="image") == []
+    assert not find(rows, since=movie["ts"]+500) and not find(rows, until=first["ts"])
+    assert not find(rows, cancelled=lambda: True)
+    st.create("msg", ch=GENERAL, text="Потом")
+    assert len(find(rows)) == 2 and len(find(snapshot(a))) == 3
+
+
 def test_independent_rooms(clients):
     _, a, _ = clients
     first = a.active

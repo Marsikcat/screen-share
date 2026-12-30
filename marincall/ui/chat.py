@@ -5,7 +5,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal, QSize, QRectF
+from PySide6.QtGui import QImageReader, QPainter, QPixmap, QColor
 from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
                                QScrollArea, QToolButton, QVBoxLayout, QWidget)
 
@@ -118,12 +119,14 @@ class MessageList(QScrollArea):
         self._generation = 0
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.wallpaper = self._wallpaper()
         self.content = QWidget()
         self.col = QVBoxLayout(self.content)
         self.col.setContentsMargins(0, 0, 0, 16)
         self.col.setSpacing(0)
         self.col.addStretch(1)
         self.setWidget(self.content)
+        self.content.setAutoFillBackground(False)
         self.toolbar = HoverToolbar(self.content, view)
         self.verticalScrollBar().valueChanged.connect(self._on_scroll)
         # at the bottom stays at the bottom whatever makes the chat taller: pictures, reactions,
@@ -136,11 +139,39 @@ class MessageList(QScrollArea):
         self._missed = 0           # arrived while you were reading older messages
         self.jump = QToolButton(self.viewport())
         self.jump.setCursor(Qt.PointingHandCursor)
-        self.jump.setStyleSheet(f"QToolButton {{ background: {T.c['accent']}; color: white; border: none;"
+        self.jump.setStyleSheet(f"QToolButton {{ background: {T.c['accent']}; color: {T.c['on_accent']}; border: none;"
                                 f"border-radius: 14px; padding: 5px 14px; font-weight: 600; }}"
                                 f"QToolButton:hover {{ background: {T.c['accent_hover']}; }}")
         self.jump.clicked.connect(self.to_present)
         self.jump.hide()
+
+    def _wallpaper(self):
+        path = self.core.s.get("chat_background")
+        if not path:
+            return None
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if not size.isValid() or size.isEmpty():
+            return None
+        if size.width() > 1920 or size.height() > 1920:
+            reader.setScaledSize(size.scaled(QSize(1920, 1920), Qt.KeepAspectRatio))
+        pix = QPixmap.fromImage(reader.read())
+        return pix if not pix.isNull() else None
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self.wallpaper and self.viewport().height() and self.viewport().width():
+            pix = self.wallpaper
+            p = QPainter(self.viewport())
+            p.fillRect(self.viewport().rect(), QColor(T.c["main"]))
+            p.setOpacity(self.core.s.get("chat_opacity", 24)/100)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            w, h = self.viewport().width(), self.viewport().height()
+            scale = min(pix.width()/w, pix.height()/h)
+            crop = QRectF((pix.width()-w*scale)/2, (pix.height()-h*scale)/2, w*scale, h*scale)
+            p.drawPixmap(QRectF(self.viewport().rect()), pix, crop)
+            p.end()
 
     def at_bottom(self):
         sb = self.verticalScrollBar()
@@ -865,6 +896,8 @@ class ChatView(QWidget):
         self.h_sep.setFixedSize(1, 24)
         self.h_sep.setStyleSheet(f"background: {T.c['divider']};")
         self.h_topic = QLabel()
+        self.h_topic.setMinimumWidth(1)
+        self.h_name.setMinimumWidth(20)
         self.h_topic.setStyleSheet(f"color: {T.c['muted']};")
         members = IconButton("users", "Список участников", 22, 34, checkable=True)
         self.members_button = members
@@ -930,6 +963,7 @@ class ChatView(QWidget):
             if version and parse_version(version) < (3, 4):
                 topic = f"у собеседника версия {version} – личные сообщения дойдут, когда он обновится"
         self.h_topic.setText(topic)
+        self.h_topic.setToolTip(topic)
         self.h_sep.setVisible(bool(topic))
         self.composer.set_placeholder(("@" if dm else "#") + ch["name"],
                                       offline=dm and ch["peer"] not in self.core.mesh.peers_map)

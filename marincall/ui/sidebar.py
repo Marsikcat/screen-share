@@ -108,10 +108,12 @@ class VoiceMemberRow(QFrame):
         self.name = name
         lay.addWidget(name, 1)
         if st.get("streaming"):
-            live = QLabel("В ЭФИРЕ")
+            paused = st.get("share_paused")
+            live = QLabel("ПАУЗА" if paused else "В ЭФИРЕ")
             live.setAlignment(Qt.AlignCenter)
             live.setFixedHeight(T.px(16))
-            live.setStyleSheet(f"background: {T.c['red']}; color: white; border-radius: 4px;"
+            live.setStyleSheet(f"background: {T.c['active' if paused else 'red']}; "
+                               f"color: {T.c['header'] if paused else 'white'}; border-radius: 4px;"
                                f"font-size: {T.px(7)}pt; font-weight: 800; padding: 0 5px;")
             lay.addWidget(live, 0, Qt.AlignVCenter)
         for flag, icon_name in (("muted", "mic_off"), ("deafened", "headphones_off")):
@@ -164,10 +166,15 @@ class Sidebar(QWidget):
         mark.setAlignment(Qt.AlignCenter)
         mark.setFixedSize(28, 28)
         mark.setStyleSheet(f"background: {T.c['accent']}; border-radius: 9px;")
-        mark.setPixmap(icons.pixmap("wave", "#ffffff", 20))
+        mark.setPixmap(icons.pixmap("wave", T.c["on_accent"], 20))
         h.addWidget(mark)
         h.addWidget(self.room, 1)
+        self.bell = IconButton("bell", "Уведомления (Ctrl+I)", 18, 30)
+        self.bell.clicked.connect(window.show_inbox)
+        h.addWidget(self.bell)
         h.addWidget(chev)
+        (window.book.changed if window.book else core.inbox_changed).connect(self.update_bell)
+        self.update_bell()
         self.header.mousePressEvent = lambda e: self.room_menu()
         lay.addWidget(self.header)
 
@@ -282,6 +289,14 @@ class Sidebar(QWidget):
         if row:
             row.set_speaking(on and not self.core.member(uid)["state"].get("muted"))
 
+    def update_bell(self):
+        from .inbox import rooms
+        count = sum(not r["read"] for c in rooms(self.win) for r in c.s.get("inbox", [])
+                    if r["uid"] not in c.s.get("blocked", []))
+        self.bell.fixed_color = T.c["link"] if count else None
+        self.bell.set_icon("bell")
+        self.bell.setToolTip(f"Уведомления (Ctrl+I) · непрочитанных {count}")
+
     def update_room(self):
         self.room.setText(elide(self.core.room_name(), 24))
 
@@ -323,6 +338,9 @@ class Sidebar(QWidget):
         if not ch:
             return
         m = QMenu(self)
+        if ch["kind"] in ("text", "dm"):
+            from .inbox import channel_menu
+            channel_menu(m, self.core, cid)
         if ch["kind"] == "dm":
             m.addAction("Отметить как прочитанное", lambda: (self.core.mark_read(cid), self.update_unread()))
             m.exec(pos)
@@ -581,6 +599,7 @@ class Sidebar(QWidget):
 
     def update_user(self):
         s = self.core.s
+        self.me_avatar.decoration = s.get("decoration", "")
         self.me_avatar.set(s["name"], s["color"], self.core.avatar_path(self.core.me))
         self.me_avatar.status = self.core.my_status()
         self.me_avatar.update()
