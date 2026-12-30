@@ -15,11 +15,13 @@ read-only archive and is not replicated.
 """
 
 import bisect
+from functools import partial
 import hashlib
 import json
 import re
 import time
 
+from . import history
 from .config import MAX_TEXT
 from .permissions import MANAGEMENT, ROLES
 
@@ -211,6 +213,13 @@ def validate(ev, legacy=False, need_sig=True, suffix=""):
     return out
 
 
+def _decode(line, legacy=False, suffix=""):
+    try:
+        return validate(json.loads(line), legacy=legacy, suffix=suffix)
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        return None
+
+
 class Store:
     def __init__(self, room_dir, me, sign, verify, access=None, private=None):
         """sign(bytes) -> 64-byte signature; verify(author_hex, bytes, sig_bytes) -> bool."""
@@ -225,7 +234,11 @@ class Store:
         self.sign, self.verify = sign, verify
         self.log_path = room_dir / "events3.jsonl"
         self.legacy_path = room_dir / "events.jsonl"      # 2.x history
-        self.events = {}
+        self.events = history.Events()
+        self.history = history.History(self.log_path, self.suffix, partial(_decode, suffix=self.suffix))
+        self._check_tail = True
+        self._visible = {}
+        self._highest, self._vector = {}, {}
         self.seqs = {}              # author -> set of seqs we hold
         self.channels = {}
         self._pending_channels = {}  # another author's Firebase snapshot can arrive first
@@ -249,43 +262,63 @@ class Store:
 
     # ── persistence ─────────────────────────────────────────────────
     def _load(self):
-        # our own disk: signatures were verified when the events arrived
         for path, legacy in ((self.legacy_path, True), (self.log_path, False)):
             if not path.exists():
                 continue
-            with open(path, encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        ev = validate(json.loads(line), legacy=legacy, suffix=self.suffix)
-                    except ValueError:
-                        continue
-                    if ev and ev["id"] not in self.events and self._permitted(ev):
-                        self._apply(ev)
+            if not legacy and path.stat().st_size >= history.INDEX_AFTER:
+                for ev, ref in self.history.entries():
+                    if ev["id"] not in self.events and self._permitted(ev):
+                        self._apply(ev, ref)
+            else:
+                with path.open("rb") as f:
+                    for line in f:
+                        ev = _decode(line, legacy, self.suffix)
+                        if ev and ev["id"] not in self.events and self._permitted(ev):
+                            self._apply(ev)
 
     def _append(self, ev):
-        with open(self.log_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        with self.log_path.open("a+b") as f:
+            if self._check_tail and f.tell():
+                # Keep the new event separate if a crash left a torn last record.
+                f.seek(-1, 2)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            self._check_tail = False
+            offset = f.tell()
+            f.write((json.dumps(ev, ensure_ascii=False) + "\n").encode())
+        if ev["k"] == "msg" and offset >= history.INDEX_AFTER:
+            return self.history, offset, self.history.flags(ev)
+        return None
 
     # ── replication ─────────────────────────────────────────────────
     def vector(self):
         """Highest seq per author with no gaps below it."""
-        vec = {}
-        for author, seqs in self.seqs.items():
-            if not UID_RE.match(author):
-                continue                     # 2.x archive is local only
-            n = 0
-            while n + 1 in seqs:
-                n += 1
-            vec[author] = n
-        return vec
+        return self._vector.copy()
+
+    def batches_for(self, vec, limit=300):
+        """Read only missing payloads. Bound memory when a new peer needs the whole log."""
+        batch = []
+        for author in sorted(self._vector):
+            seen = vec.get(author, 0)
+            if type(seen) is not int or seen < 0:
+                seen = 0
+            highest = self._highest[author]
+            if seen >= highest:
+                continue
+            if highest == self._vector[author]:
+                seqs = range(seen + 1, highest + 1)
+            else:
+                seqs = sorted(n for n in self.seqs[author] if n > seen)
+            for seq in seqs:
+                batch.append(self.events[f"{author}:{seq}{self.suffix}"])
+                if len(batch) == limit:
+                    yield batch
+                    batch = []
+        if batch:
+            yield batch
 
     def missing_for(self, vec):
-        out = []
-        for ev in self.events.values():
-            if "sig" in ev and ev["s"] > int(vec.get(ev["a"], 0) or 0):
-                out.append(ev)
-        out.sort(key=lambda e: (e["a"], e["s"]))
-        return out
+        return [ev for batch in self.batches_for(vec) for ev in batch]
 
     def _permitted(self, ev):
         if not self.scope:
@@ -311,12 +344,12 @@ class Store:
             return None
         if not self.verify(ev["a"], self.scope + canonical(ev), bytes.fromhex(ev["sig"])):
             return None
-        self._apply(ev)
-        self._append(ev)
+        ref = self._append(ev)
+        self._apply(ev, ref)
         return ev
 
     def create(self, event_kind, **payload):
-        seq = max(self.seqs.get(self.me, {0})) + 1
+        seq = self._highest.get(self.me, 0) + 1
         ev = validate({"id": f"{self.me}:{seq}{self.suffix}", "a": self.me, "s": seq, "k": event_kind,
                        "ts": now_ms(), **payload}, need_sig=False, suffix=self.suffix)
         if not ev:
@@ -325,16 +358,35 @@ class Store:
         return self.add(ev)
 
     # ── state rebuild ───────────────────────────────────────────────
-    def _apply(self, ev):
+    def _apply(self, ev, ref=None):
         if self.scope and not self.private:
             self.access.apply(ev)
-        self.events[ev["id"]] = ev
-        self.seqs.setdefault(ev["a"], set()).add(ev["s"])
+        uid, seq = ev["a"], ev["s"]
+        seqs = self.seqs.setdefault(uid, set())
+        seqs.add(seq)
+        if len(uid) == 64:
+            self._highest[uid] = max(seq, self._highest.get(uid, 0))
+            contiguous = self._vector.get(uid, 0)
+            while contiguous + 1 in seqs:
+                contiguous += 1
+            self._vector[uid] = contiguous
         k, v = ev["k"], (ev["ts"], ev["id"])
+        self.events.rows[ev["id"]] = ev
         if k == "msg":
-            msg = {"id": ev["id"], "author": ev["a"], "ch": ev["ch"], "ts": shown_ts(ev["ts"]),
-                   "text": ev["text"], "reply": ev["reply"], "files": ev["files"]}
-            bisect.insort(self.messages.setdefault(ev["ch"], []), msg, key=self.sort_key)
+            ts = shown_ts(ev["ts"])
+            if ref:
+                log, offset, flags = ref
+                msg = history.Message(log, offset, ev["id"], uid, ev["ch"], ts, ev["reply"], flags)
+                self.events.rows[ev["id"]] = msg
+            else:
+                msg = {"id": ev["id"], "author": uid, "ch": ev["ch"], "ts": ts,
+                       "text": ev["text"], "reply": ev["reply"], "files": ev["files"]}
+            rows = self.messages.setdefault(ev["ch"], [])
+            if not rows or self.sort_key(rows[-1]) <= (ts, ev["id"]):
+                rows.append(msg)
+            else:
+                bisect.insort(rows, msg, key=self.sort_key)
+            self._visible.pop(ev["ch"], None)
             self.msg_by_id[msg["id"]] = msg
             if msg["reply"]:
                 self.replies.setdefault(msg["reply"], set()).add(msg["id"])
@@ -355,6 +407,7 @@ class Store:
         elif k in ("del", "remove"):
             if k == "remove" or author_of(ev["target"]) == ev["a"]:
                 self.deleted.add(ev["target"])
+                self._visible.clear()
         elif k == "react":
             per = self.reactions.setdefault(ev["target"], {}).setdefault(ev["emoji"], {})
             cur = per.get(ev["a"])
@@ -439,7 +492,15 @@ class Store:
         return ch if self.accessible(cid, self.me) else None
 
     def visible_messages(self, cid):
-        return [m for m in self.messages.get(cid, []) if m["id"] not in self.deleted]
+        rows = self.messages.get(cid, [])
+        if not self.deleted:
+            return rows
+        if cid not in self._visible:
+            self._visible[cid] = [m for m in rows if m["id"] not in self.deleted]
+        return self._visible[cid]
+
+    def may_mention(self, msg):
+        return not isinstance(msg, history.Message) or msg.flags & 2 or msg.id in self.edits
 
     def text_of(self, msg):
         edit = self.edits.get(msg["id"])

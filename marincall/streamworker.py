@@ -222,7 +222,7 @@ class Worker:
     def _audio_loop(self):
         import av
         import numpy as np
-        from .appaudio import BLOCK, Input, mix, selection
+        from .appaudio import BLOCK, Mixer
         sent = 0
 
         def encode(samples_s16):
@@ -235,26 +235,21 @@ class Worker:
             self._mux(self.audio.encode(frame))
 
         if self.cfg["audio"] != "test":
-            current, readers = None, []
+            current = None
+            mixer = Mixer(self.cfg["parent_pid"], lambda msg: _say("WARN " + msg))
             silence = np.zeros(BLOCK, np.int16)
             try:
                 while not self.stopping.is_set():
                     if current != self.inputs:
                         current = self.inputs
-                        for reader in readers:
-                            reader.stop.set()
-                        mode, apps = current
-                        sources = selection(apps) if mode in ("app", "apps") else ([mode] if mode else [])
-                        readers = [Input(item, self.cfg["parent_pid"], lambda msg: _say("WARN " + msg))
-                                   for item in sources]
+                        mixer.configure(*current)
                     wait = self.t0 + (sent + BLOCK // 2) / SR - time.perf_counter()
                     if wait > 0:
                         self.stopping.wait(min(0.02, wait))
                         continue
-                    encode(mix(r.take() for r in readers) if readers else silence)
+                    encode(mixer.take() if mixer.readers else silence)
             finally:
-                for reader in readers:
-                    reader.stop.set()
+                mixer.close()
         else:
             t = np.arange(SR // 50) / SR
             tone = (np.sin(2 * np.pi * 330 * t) * 3000).astype(np.int16)

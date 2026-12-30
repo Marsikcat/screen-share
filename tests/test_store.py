@@ -24,6 +24,92 @@ def make_store(path, key=None):
     return Store(path, key.public().to_bytes().hex(), lambda data: key.sign(data).to_bytes(), verify), key
 
 
+def test_index_is_lazy_and_can_be_rebuilt(tmp_path, monkeypatch):
+    from marincall import history
+    monkeypatch.setattr(history, "INDEX_AFTER", 1)
+    st, key = make_store(tmp_path)
+    cid = "d:text:general"
+    ev = [st.create("msg", ch=cid, text=f"номер {i}") for i in range(150)]
+    attach = {"id": "1"*32, "name": "photo.png", "size": 20, "type": "image/png"}
+    reply = st.create("msg", ch=cid, text="ответ @Анна", reply=ev[0]["id"], files=[attach])
+    st.create("edit", target=ev[0]["id"], text="изменено")
+    st.create("pin", target=reply["id"], on=True)
+    st.create("del", target=ev[5]["id"])
+    initial = st.missing_for({})
+    st.history.close()
+    for _ in range(2):
+        restored, _ = make_store(tmp_path, key)
+        assert not restored.history.cache
+        assert restored.vector() == st.vector()
+        assert restored.missing_for(st.vector()) == []
+        assert not restored.history.cache
+        rows = restored.visible_messages(cid)
+        assert len(rows) == 150 and restored.pinned(cid)[0] is rows[-1]
+        assert not restored.history.cache
+        assert restored.may_mention(rows[-1]) and not restored.may_mention(rows[1])
+        assert rows[-1]["files"] == [attach]
+        assert restored.text_of(rows[0]) == "изменено"
+        assert restored.thread(rows[0]["id"]) == [rows[0], rows[-1]]
+        assert restored.search("photo") == [rows[-1]]
+        assert restored.missing_for({}) == initial
+        assert len(restored.history.cache) <= history.CACHE_ROWS
+        restored.history.close()
+
+    index = restored.history.index
+    assert index.exists() and "номер".encode() not in index.read_bytes()
+    index.write_bytes(b"partial")
+    st, _ = make_store(tmp_path, key)
+    assert st.events[reply["id"]] == reply and st.missing_for({}) == initial
+    extra = st.create("msg", ch=cid, text="дописано")
+    st.history.close()
+    st, _ = make_store(tmp_path, key)
+    assert st.missing_for({st.me: extra["s"] - 1}) == [extra]
+    assert st.visible_messages(cid)[-1]["text"] == "дописано"
+    st.history.close()
+    # Truncation invalidates the offset cache, including old replies and pins.
+    path = tmp_path / "events3.jsonl"
+    path.write_bytes(path.read_bytes().splitlines(keepends=True)[0])
+    short, _ = make_store(tmp_path, key)
+    assert short.missing_for({}) == [ev[0]]
+    short.history.close()
+
+
+def test_index_after_interrupted_append(tmp_path, monkeypatch):
+    from marincall import history
+    monkeypatch.setattr(history, "INDEX_AFTER", 0)
+    st, key = make_store(tmp_path)
+    cid = "d:text:general"
+    first = st.create("msg", ch=cid, text="первая")
+    st.history.close()
+    with st.log_path.open("ab") as log:
+        log.write(b'{"id":"incomplete')
+    st, _ = make_store(tmp_path, key)
+    second = st.create("msg", ch=cid, text="вторая")
+    assert st.events[second["id"]] == second
+    st.history.close()
+    for _ in range(2):
+        restored, _ = make_store(tmp_path, key)
+        assert restored.missing_for({}) == [first, second]
+        restored.history.close()
+
+
+def test_index_sparse_replay(tmp_path, monkeypatch):
+    from marincall import history
+    monkeypatch.setattr(history, "INDEX_AFTER", 0)
+    a, _ = make_store(tmp_path / "a")
+    b, key = make_store(tmp_path / "b")
+    events = [a.create("msg", ch="d:text:general", text=str(i)) for i in range(5)]
+    for i in [3, 0, 4]:
+        b.add(events[i])
+    b, _ = make_store(tmp_path / "b", key)
+    assert b.vector() == {a.me: 1}
+    assert list(b.batches_for({a.me: 1}, 1)) == [[events[3]], [events[4]]]
+    for i in [2, 1]:
+        b.add(events[i])
+    assert b.vector() == {a.me: 5} and b.missing_for({}) == events
+    b.history.close()
+
+
 def test_ids_longer_than_a_key_survive(tmp_path):
     # 3.0–3.2 cut "<64-hex key>:<seq>" to 64 characters: replies, reactions, edits
     # and deletes all pointed at nothing

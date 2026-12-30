@@ -1,5 +1,6 @@
 """Text channel view: header, message list, composer."""
 
+import bisect
 import tempfile
 import time
 from pathlib import Path
@@ -17,9 +18,9 @@ from .search import MessageCard
 from .theme import T
 from .widgets import Avatar, IconButton, label, button
 
-PAGE = 80
+PAGE = 48
+WINDOW = PAGE * 3
 GROUP_GAP_MS = 7 * 60 * 1000
-UNREAD_REACH = 400          # how far back a channel opens to show its first unread message
 
 
 class NewDivider(QWidget):
@@ -113,7 +114,8 @@ class MessageList(QScrollArea):
         self.view, self.core = view, view.core
         self.cid = None
         self.shown = []            # [(msg, widget)] in display order
-        self.start = 0             # index into the channel's message list
+        self.start = self.end = self._total = 0
+        self._generation = 0
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.content = QWidget()
@@ -142,11 +144,18 @@ class MessageList(QScrollArea):
 
     def at_bottom(self):
         sb = self.verticalScrollBar()
-        return sb.value() >= sb.maximum() - 40
+        return self.end == self._total and sb.value() >= sb.maximum() - 40
+
+    def _later(self, ms, fn):
+        generation = self._generation
+        QTimer.singleShot(ms, self, lambda: fn() if generation == self._generation else None)
 
     def scroll_bottom(self):
-        QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(self.verticalScrollBar().maximum()))
-        QTimer.singleShot(60, lambda: self.verticalScrollBar().setValue(self.verticalScrollBar().maximum()))
+        def bottom():
+            if self.end == self._total and not self._loading:
+                self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+        self._later(0, bottom)
+        self._later(60, bottom)
 
     def _clear(self):
         self.toolbar.hide()
@@ -161,40 +170,55 @@ class MessageList(QScrollArea):
     def _first_unread(self, msgs):
         if self.unread_since is None:
             return None
-        return next((i for i, m in enumerate(msgs)
-                     if m["ts"] > self.unread_since and m["author"] != self.core.me), None)
+        index = bisect.bisect_right(msgs, self.unread_since, key=lambda m: m["ts"])
+        return next((i for i in range(index, len(msgs)) if msgs[i]["author"] != self.core.me), None)
 
-    def set_channel(self, cid, keep_scroll=False, fresh=False):
-        """fresh: the channel was just opened — show where the unread messages begin."""
+    def set_channel(self, cid, keep_scroll=False, fresh=False, bounds=None):
+        """Keep only a window of widgets, even for search results years back."""
         old = self.verticalScrollBar().value()
-        if keep_scroll and cid == self.cid and self.at_bottom() and not self._loading:
-            keep_scroll = False                 # rebuilt while at the bottom: stay at the bottom
+        self._generation += 1
+        if keep_scroll and self.at_bottom() and not self._loading:
+            keep_scroll = False
         self.cid = cid
         msgs = self.core.store_for(cid).visible_messages(cid)
+        self._total = len(msgs)
         first_unread = self._first_unread(msgs)
-        if not keep_scroll:
-            self.start = max(0, len(msgs) - PAGE)
-            if fresh and first_unread is not None:
-                self.start = min(self.start, max(first_unread - 5, len(msgs) - UNREAD_REACH, 0))
-        self.start = min(self.start, max(0, len(msgs) - 1)) if msgs else 0
+        self._loading = True
+        if bounds is not None:
+            self.start, self.end = bounds
+        elif keep_scroll:
+            self.start = min(self.start, max(0, self._total - PAGE))
+            self.end = min(self._total, max(self.end, self.start + PAGE))
+        else:
+            self.end = self._total
+            self.start = max(0, self.end - PAGE)
+            if fresh and first_unread is not None and self.end - first_unread <= WINDOW:
+                self.start = min(self.start, max(first_unread - 5, self.end - WINDOW, 0))
+        self.start = max(self.start, self.end - WINDOW)
+        self._stick = bounds is None and not keep_scroll
         self._clear()
         self._divider = None
         if self.start == 0:
             self.col.addWidget(self._welcome())
         prev = None
-        for i, m in enumerate(msgs[self.start:], self.start):
+        for i, m in enumerate(msgs[self.start:self.end], self.start):
             self._add(m, prev, first_unread=i == first_unread)
             prev = m
-        self._missed = 0
+        if not keep_scroll and bounds is None:
+            self._missed = 0
         self._receipt = None
         self.update_receipt()
+        if bounds is not None:
+            return
+        self._loading = False
         if keep_scroll:
-            QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(old))
+            self._later(0, lambda: self.verticalScrollBar().setValue(old))
         elif fresh and self._divider is not None:
-            QTimer.singleShot(60, self._show_divider)
+            self._later(60, self._show_divider)
         else:
             self.scroll_bottom()
-        QTimer.singleShot(100, self._update_jump)
+        self._later(100, self._update_jump)
+        self._later(120, self._fill_viewport)
 
     def update_receipt(self):
         """Conversations: under your newest message — read, delivered, or still on its way."""
@@ -202,7 +226,7 @@ class MessageList(QScrollArea):
             self._receipt.hide()
             self._receipt.deleteLater()
             self._receipt = None
-        if not (self.cid or "").startswith("dm:") or not self.shown:
+        if not (self.cid or "").startswith("dm:") or not self.shown or self.end != self._total:
             return
         last, w = self.shown[-1]
         if last["author"] != self.core.me:
@@ -244,7 +268,7 @@ class MessageList(QScrollArea):
 
     def to_present(self):
         msgs = self.core.store_for(self.cid).visible_messages(self.cid)
-        if self.start < len(msgs) - 2 * PAGE:      # far back in history: load just the latest again
+        if self.end < len(msgs) or self.start < len(msgs) - 2 * PAGE:
             self.set_channel(self.cid)
         self._stick = True
         self.scroll_bottom()
@@ -254,7 +278,7 @@ class MessageList(QScrollArea):
     def _update_jump(self):
         sb = self.verticalScrollBar()
         far = sb.maximum() - sb.value() > self.viewport().height() // 2
-        if far or self._missed:
+        if far or self.end < self._total or self._missed:
             self.jump.setText(f"Новых сообщений: {self._missed}  ↓" if self._missed else "К последним сообщениям  ↓")
             self.jump.adjustSize()
             self.jump.move((self.viewport().width() - self.jump.width()) // 2,
@@ -269,6 +293,28 @@ class MessageList(QScrollArea):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._update_jump()
+        if not self.verticalScrollBar().maximum():
+            self._later(120, self._fill_viewport)
+
+    def _fill_viewport(self):
+        # A tall screen can fit a full page of grouped one-line messages.
+        if (self._loading or not self.shown or self.verticalScrollBar().maximum()
+                or len(self.shown) >= min(WINDOW, self._total) or not self.isVisible()):
+            return
+        start = max(0, self.start - PAGE)
+        end = min(self._total, start + WINDOW)
+        start = max(0, end - WINDOW)
+        anchor = self.shown[0][0]["id"]
+        present = self.end == self._total
+        self.set_channel(self.cid, bounds=(start, end))
+
+        def restore():
+            widget = self.widget_for(anchor)
+            sb = self.verticalScrollBar()
+            sb.setValue(sb.maximum() if present else (widget.y() if widget else 0))
+            self._done_jumping()
+            self._update_jump()
+        self._later(30, restore)
 
     def _welcome(self):
         ch = self.core.channel(self.cid) or {"name": "", "kind": "text"}
@@ -322,11 +368,19 @@ class MessageList(QScrollArea):
         return w
 
     def append(self, msg):
+        msgs = self.core.store_for(self.cid).visible_messages(self.cid)
+        if self._total == len(msgs):
+            return  # the first signal already displayed this entire sync batch
         stick = self.at_bottom() or msg["author"] == self.core.me
         if not stick:
-            self._missed += 1                   # shown on the «Новых сообщений: N ↓» button
-        msgs = self.core.store_for(self.cid).visible_messages(self.cid)
-        if msgs and msgs[-1]["id"] == msg["id"]:
+            self._missed += max(1, len(msgs) - self._total)
+        if not stick and self.shown and (self.end < self._total or len(self.shown) >= WINDOW):
+            self._total = len(msgs)
+            self._update_jump()
+            return
+        if (len(msgs) == self.end + 1 and len(self.shown) < WINDOW
+                and msgs[-1]["id"] == msg["id"]):
+            self._total = self.end = len(msgs)
             prev = self.shown[-1][0] if self.shown else None
             self._add(msg, prev)
         else:  # arrived out of order (sync) — rebuild in place
@@ -368,21 +422,22 @@ class MessageList(QScrollArea):
     def reveal(self, mid):
         """Scroll to a message (loading older history if needed) and light it up."""
         msgs = self.core.store_for(self.cid).visible_messages(self.cid)
-        idx = next((i for i, m in enumerate(msgs) if m["id"] == mid), None)
-        if idx is None:
+        store = self.core.store_for(self.cid)
+        msg = store.msg_by_id.get(mid)
+        if not msg or msg["ch"] != self.cid or mid in store.deleted:
             return False
-        self._loading = True                    # no paging or bottom-sticking while we jump
-        if idx < self.start:
-            self.start = max(0, idx - 15)
-            self.set_channel(self.cid, keep_scroll=True)
-        w = self.widget_for(mid)
+        idx = bisect.bisect_left(msgs, store.sort_key(msg), key=store.sort_key)
+        start = max(0, min(idx - PAGE // 2, len(msgs) - PAGE))
+        self.set_channel(self.cid, bounds=(start, min(len(msgs), start + PAGE)))
 
         def go():
+            w = self.widget_for(mid)
             if w is not None:
                 self.ensureWidgetVisible(w, 0, max(60, self.viewport().height() // 3))
                 w.flash()
-            QTimer.singleShot(300, self._done_jumping)
-        QTimer.singleShot(80, go)
+            self._done_jumping()
+            self._update_jump()
+        self._later(60, go)
         return True
 
     def edit_last_own(self):
@@ -394,6 +449,7 @@ class MessageList(QScrollArea):
 
     def _done_jumping(self):
         self._loading = False
+        self._later(120, self._fill_viewport)
         self._stick = self.at_bottom()        # reading old messages now: don't pull back down
 
     def _on_range(self, _lo, hi):
@@ -401,20 +457,37 @@ class MessageList(QScrollArea):
             self.verticalScrollBar().setValue(hi)
 
     def _on_scroll(self, value):
-        if not self._loading:
-            self._stick = value >= self.verticalScrollBar().maximum() - 40
+        if self._loading:
+            return
+        self._stick = self.at_bottom()
         self._update_jump()
-        if value == 0 and self.start > 0 and not self._loading:
-            self._loading = True
-            sb = self.verticalScrollBar()
-            before = sb.maximum()
-            self.start = max(0, self.start - PAGE)
-            self.set_channel(self.cid, keep_scroll=True)
+        sb = self.verticalScrollBar()
+        if not self.shown or not sb.maximum():
+            return
+        if value == 0 and self.start > 0:
+            start = max(0, self.start - PAGE)
+            end = min(self.end, start + WINDOW)
+            msg, widget = self.shown[0]
+        elif value == sb.maximum() and self.end < self._total:
+            end = min(self._total, self.end + PAGE)
+            start = max(self.start, end - WINDOW)
+            msg, widget = self.shown[-1]
+        else:
+            return
+        y = widget.y() - sb.value()
+        self._loading = True
+
+        def page():
+            self.set_channel(self.cid, bounds=(start, end))
 
             def restore():
-                sb.setValue(sb.maximum() - before)
-                self._loading = False
-            QTimer.singleShot(30, restore)
+                anchor = self.widget_for(msg["id"])
+                if anchor:
+                    sb.setValue(anchor.y() - y)
+                self._done_jumping()
+                self._update_jump()
+            self._later(30, restore)
+        self._later(0, page)
 
 
 class PinsPopup(QFrame):

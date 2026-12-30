@@ -32,9 +32,8 @@ class Channels:
             vec = {u: n for u, n in msg["v"].items() if type(n) is int and n >= 0}
             if msg.get("ask"):
                 self.mesh.send(uid, {"t": "pv", "ch": cid, "v": st.vector()})
-            missing = st.missing_for(vec)
-            for i in range(0, len(missing), 100):
-                self.mesh.send(uid, {"t": "pe", "ch": cid, "e": missing[i:i + 100]})
+            for batch in st.batches_for(vec, 100):
+                self.mesh.send(uid, {"t": "pe", "ch": cid, "e": batch})
         elif msg["t"] == "pe" and isinstance(msg.get("e"), list):
             fresh = [ev for e in msg["e"][:100] if (ev := st.add(e))]
             if fresh:

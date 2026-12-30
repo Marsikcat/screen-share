@@ -267,7 +267,7 @@ class Cloud(QObject):
         self._status("Подключаемся к Firebase…")
         self.directory = Directory(client, s.room_secret(), s["secret_key"], s["firebase_mail"])
         self._room_id = s.room_id()
-        self._meta = metadata(self.core.store.events.values(), self.core.me)
+        self._meta = metadata(self.core.store.events.metadata(), self.core.me)
         self._wake = threading.Event()
         self._snapshot()
         self._expiry.start()

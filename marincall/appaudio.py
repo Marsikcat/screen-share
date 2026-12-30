@@ -153,23 +153,95 @@ def sessions():
     return result
 
 
+def volume(value):
+    return max(0, min(200, value)) if type(value) is int else 100
+
+
+def preset(items):
+    """Persist only executable paths and levels. PID and birth are session-local."""
+    paths, saved = set(), []
+    for app in items:
+        path = app.get("path")
+        if not path or os.path.normcase(path) in paths:
+            raise ValueError("Для набора выберите по одному процессу каждой программы.")
+        paths.add(os.path.normcase(path))
+        saved.append({"path": path, "volume": volume(app.get("volume"))})
+    if not 1 <= len(saved) <= MAX_APPS:
+        raise ValueError("Выберите от одного до четырёх приложений.")
+    return saved
+
+
+def restore_preset(saved, available):
+    """A missing or ambiguous match must never fall back to another program."""
+    by_path = {}
+    for item in available:
+        if item and item.get("path"):
+            by_path.setdefault(os.path.normcase(item["path"]), []).append(item)
+    selected, unavailable = {}, []
+    for entry in saved[:MAX_APPS]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            continue
+        matches = by_path.get(os.path.normcase(entry["path"]), [])
+        if len(matches) == 1:
+            app = matches[0]
+            selected[app["pid"]] = dict(app, volume=volume(entry.get("volume")))
+        else:
+            unavailable.append(Path(entry["path"]).name)
+    return selected, unavailable
+
+
 def selection(items):
-    """Only process identities need to cross the worker boundary."""
+    """Pass only process identities and levels to the capture worker."""
     unique = {}
     for item in items:
         if item and item.get("pid", 0) > 0 and item.get("birth"):
-            unique[item["pid"]] = dict(pid=item["pid"], birth=item["birth"])
+            source = dict(pid=item["pid"], birth=item["birth"])
+            if "volume" in item:
+                source["volume"] = volume(item["volume"])
+            unique[item["pid"]] = source
     if len(unique) > MAX_APPS:
         raise ValueError("Можно выбрать до четырёх приложений")
     return list(unique.values())
 
 
-def mix(blocks):
-    out = np.zeros(BLOCK, np.int32)
-    for block in blocks:
-        if block is not None:
+def mix(blocks, levels=None):
+    """Mix stereo in a wide accumulator and clip only the final sum."""
+    out = np.zeros(BLOCK, np.float32)
+    for i, block in enumerate(blocks):
+        if block is None:
+            continue
+        level = levels[i] if levels is not None else 100
+        if level == 100:
             out += block
-    return np.clip(out, -32768, 32767).astype(np.int16)
+        elif level:
+            out += block * np.float32(level / 100)
+    np.rint(out, out=out)
+    return np.clip(out, -32768, 32767, out=out).astype(np.int16)
+
+
+class Mixer:
+    def __init__(self, parent, warn):
+        self.parent, self.warn = parent, warn
+        self.readers = {}
+        self.levels = []
+
+    def configure(self, mode, apps):
+        sources = selection(apps) if mode in ("app", "apps") else ([mode] if mode else [])
+        wanted, levels = {}, []
+        for source in sources:
+            is_app = isinstance(source, dict)
+            key = (source["pid"], source["birth"]) if is_app else source
+            levels.append(source.get("volume", 100) if is_app else 100)
+            wanted[key] = self.readers.get(key) or Input(source, self.parent, self.warn)
+        for key in self.readers.keys() - wanted.keys():
+            self.readers[key].stop.set()
+        self.readers, self.levels = wanted, levels
+
+    def take(self):
+        return mix((reader.take() for reader in self.readers.values()), self.levels)
+
+    def close(self):
+        self.configure("", [])
 
 
 class Input:

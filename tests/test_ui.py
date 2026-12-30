@@ -107,7 +107,34 @@ def check_layout(style):
             apps.pop(1)
             dlg._refresh()
             assert 1 not in dlg.chosen and len(dlg.chosen) == 3
+            dlg.sliders[2].setValue(35)
+            dlg._refresh()
+            assert dlg.chosen[2]["volume"] == 35
+            for i in [3, 4]:
+                dlg.rows[i].setCheckState(Qt.Unchecked)
+            with patch("marincall.ui.dialogs.ask_text", return_value="Игра"):
+                dlg._save_preset()
+            assert s["audio_presets"]["Игра"] == [{"path": sys.executable, "volume": 35}]
+            apps.pop(3)
+            apps.pop(4)
+            apps.pop(5)
+            dlg.sliders[2].setValue(150)
+            dlg._load_preset()
+            assert dlg.sliders[2].value() == 35
+            with patch("marincall.ui.dialogs.confirm", return_value=True):
+                dlg._delete_preset()
+            assert not s["audio_presets"]
             dlg.close()
+            sender = stream.StreamSender(None)
+            sender.running = True
+            sender.apps = [dict(pid=2, birth=apps[2]["birth"], volume=72)]
+            sender.audio = "apps"
+            live = AudioPicker(win, "apps", sender.apps, live=True, sender=sender)
+            live.sliders[2].setValue(0)
+            live._preview()
+            assert sender.apps[0]["volume"] == 0
+            live.reject()
+            assert sender.apps[0]["volume"] == 72
         win.hide()
         core.sender.running = False
         app.processEvents()
@@ -161,6 +188,46 @@ def check_layout(style):
         dlg.close()
         frame.open_channel(ev["id"])
         assert frame.sidebar.items[ev["id"]].locked
+        if style == "light":
+            from PySide6.QtTest import QTest
+            from marincall.ui.chat import WINDOW, PAGE
+            from marincall import history
+            channel = ev["id"]
+            st = managed.store_for(channel)
+            with patch.object(history, "INDEX_AFTER", 0):
+                for i in range(310):
+                    st.create("msg", ch=channel, text="Проверка " + str(i))
+                managed.send_message(channel, "готово")
+            chat = frame.chat.list
+            chat.set_channel(channel)
+            def ready():
+                from time import monotonic
+                stop = monotonic() + 3
+                QTest.qWait(100)
+                while chat._loading and monotonic() < stop:
+                    QTest.qWait(30)
+                assert not chat._loading
+                QTest.qWait(60)
+            ready()
+            rows = st.visible_messages(channel)
+            assert len(chat.shown) == PAGE and chat.shown[-1][0]["text"] == "готово"
+            assert chat.reveal(rows[25]["id"])
+            ready()
+            assert chat.widget_for(rows[25]["id"]) and len(chat.shown) <= WINDOW
+            sb = chat.verticalScrollBar()
+            for _ in range(4):
+                end = chat.end
+                sb.setValue(sb.maximum())
+                ready()
+                assert chat.end > end and len(chat.shown) <= WINDOW
+            start = chat.start
+            sb.setValue(0)
+            ready()
+            assert chat.start < start and len(chat.shown) <= WINDOW
+            chat.to_present()
+            ready()
+            assert chat.shown[-1][0]["id"] == rows[-1]["id"] and chat.at_bottom()
+            st.history.close()
         frame.open_settings("startup")
         app.processEvents()
         assert frame.settings_view.scroll.horizontalScrollBar().maximum() == 0

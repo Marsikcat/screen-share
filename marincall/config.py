@@ -99,6 +99,7 @@ DEFAULTS = {
     "stream_idle": True,
     "compact_voice": False,
     "video_positions": {},
+    "audio_presets": {},       # local EXE paths and per-app levels, never PIDs
     "stream_audio": "system",   # "system" = the PC minus MarinCall, a dshow device, "" = none
     "stream_volume": 100,       # the sound of streams we watch, percent
     "camera_device": "",        # DirectShow video device for video calls, "" = the first one

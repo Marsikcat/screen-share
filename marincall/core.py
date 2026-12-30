@@ -37,7 +37,7 @@ class Core(QObject, Calls, Transfers, Channels):
     _checked = Signal(str, object, bool)
     _prepared = Signal(str, str, object, object)
     channels_changed = Signal()
-    message_added = Signal(str, dict)       # channel id, message
+    message_added = Signal(str, object)       # channel id, message
     message_changed = Signal(str, str)      # channel id, message id
     message_removed = Signal(str, str)
     members_changed = Signal()
@@ -183,6 +183,8 @@ class Core(QObject, Calls, Transfers, Channels):
             self.mesh.detach()
         self.cloud.stop()
         self._mail_save.stop()
+        for store in (self.store, *self.private.values(), *self.dms.values()):
+            store.history.close()
         try:
             self.mail.save()                    # what was waiting for the save timer
         except OSError:
@@ -880,9 +882,8 @@ class Core(QObject, Calls, Transfers, Channels):
         elif t == "hello":
             self._set_state(uid, msg.get("state") or {})
         elif t == "vv" and isinstance(msg.get("v"), dict):
-            missing = self.store.missing_for(msg["v"])
-            for i in range(0, len(missing), 300):
-                self.mesh.send(uid, {"t": "ev", "e": missing[i:i + 300]})
+            for batch in self.store.batches_for(msg["v"]):
+                self.mesh.send(uid, {"t": "ev", "e": batch})
         elif t == "ev" and isinstance(msg.get("e"), list):
             fresh = [ev for ev in (self.store.add(e) for e in msg["e"][:1000]) if ev]
             if fresh:
@@ -902,9 +903,10 @@ class Core(QObject, Calls, Transfers, Channels):
             # they have something for us (or we for them): open the conversation on our side too
             st = self.dm_store(uid, create=bool(msg["v"]) or uid in self.dms)
             if st is not None:
-                missing = [ev for ev in st.missing_for(msg["v"]) if self._accept_dm(uid, ev)]
-                for i in range(0, len(missing), 300):
-                    self.mesh.send(uid, {"t": "dm_ev", "e": missing[i:i + 300]})
+                for batch in st.batches_for(msg["v"]):
+                    events = [ev for ev in batch if self._accept_dm(uid, ev)]
+                    if events:
+                        self.mesh.send(uid, {"t": "dm_ev", "e": events})
                 if msg.get("ask"):
                     self._send_dm_vector(uid, ask=False)
         elif t == "dm_ev" and isinstance(msg.get("e"), list):
@@ -1123,7 +1125,8 @@ class Core(QObject, Calls, Transfers, Channels):
                 break
             if m["author"] != self.me and m["id"] not in store.deleted:
                 count += 1
-                mentions += personal or self.mentions_me(store.text_of(m))
+                if personal or (store.may_mention(m) and self.mentions_me(store.text_of(m))):
+                    mentions += 1
         return count, mentions
 
     # ── text actions ────────────────────────────────────────────────

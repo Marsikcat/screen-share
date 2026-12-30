@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QFrame, QGridLa
                                QLabel, QListWidget, QListWidgetItem, QMenu, QScrollArea, QSlider, QStackedWidget,
                                QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
-from .. import stream
+from .. import appaudio, stream
 from . import icons, theme
 from .theme import T, mix
 from .widgets import Avatar, button, label
@@ -963,6 +963,7 @@ class SourcePicker(QDialog):
         p.drawPixmap((224 - 48) // 2, (126 - 48) // 2, icons.pixmap("screen", T.c["muted"], 48, 1.4))
         p.end()
         for w in self.windows:
+            w["audio_birth"] = (appaudio.process(w["pid"]) or {}).get("birth")
             title = w["title"] if len(w["title"]) <= 44 else w["title"][:43] + "…"
             item = QListWidgetItem(QIcon(blank), title)
             item.setToolTip(w["title"])
@@ -1000,6 +1001,20 @@ class SourcePicker(QDialog):
         opts.addWidget(self.audio, 1, 1)
         self.pick_apps = button("Выбрать", "secondary", self._pick_apps)
         opts.addWidget(self.pick_apps, 1, 2)
+        self.window_level = QWidget()
+        levels = QHBoxLayout(self.window_level)
+        levels.setContentsMargins(0, 0, 0, 0)
+        levels.addWidget(label("Громкость окна"))
+        self.level = QSlider(Qt.Horizontal)
+        self.level.setRange(0, 200)
+        self.level.setValue(100)
+        self.level.setAccessibleName("Громкость окна для зрителей")
+        pct = label("100 %")
+        pct.setMinimumWidth(55)
+        self.level.valueChanged.connect(lambda value: pct.setText(f"{value} %"))
+        levels.addWidget(self.level, 1)
+        levels.addWidget(pct)
+        opts.addWidget(self.window_level, 2, 0, 1, 3)
         self.audio.currentIndexChanged.connect(self._mode)
         self._mode()
         v.addLayout(opts)
@@ -1054,10 +1069,13 @@ class SourcePicker(QDialog):
 
     def _mode(self):
         self.pick_apps.setVisible(self.audio.currentData() == stream.APPS_AUDIO)
+        self.window_level.setVisible(self.audio.currentData() == stream.APP_AUDIO)
 
     def _pick_apps(self):
         dlg = AudioPicker(self, stream.APPS_AUDIO, self.apps, self.pages.currentIndex() == 1)
-        if dlg.exec():
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if accepted:
             self.apps = list(dlg.chosen.values())
             self.pick_apps.setText(f"Выбрано {len(self.apps)}")
             self.audio.setCurrentIndex(self.audio.findData(dlg.mode.currentData()))
@@ -1091,7 +1109,8 @@ class SourcePicker(QDialog):
             self.audio.setCurrentIndex(self.audio.findData(stream.APPS_AUDIO))
             if not self._pick_apps():
                 return
-        self.source = dict(self.source, apps=self.apps)
+        self.source = dict(self.source, apps=self.apps if self.audio.currentData() == stream.APPS_AUDIO else [],
+                           window_volume=self.level.value())
         self.core.s["stream_quality"] = self.quality.currentData()
         self.core.s["stream_audio"] = self.audio.currentData()
         self.core.s.save()

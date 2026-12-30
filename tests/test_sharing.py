@@ -24,6 +24,80 @@ def test_mix_and_limit():
     assert not appaudio.mix([]).any()
 
 
+def test_mixer_changes_levels_without_recapturing(monkeypatch):
+    from threading import Event
+    readers = []
+
+    def make_reader(source, parent, warn):
+        item = SimpleNamespace(stop=Event(), take=lambda: np.full(appaudio.BLOCK, 10000, np.int16))
+        readers.append(item)
+        return item
+
+    monkeypatch.setattr(appaudio, "Input", make_reader)
+    a = dict(pid=4, birth=10, volume=50, path="game.exe")
+    b = dict(pid=6, birth=15, volume=120, path="music.exe")
+    mixer = appaudio.Mixer(9, None)
+    mixer.configure("apps", [a, b])
+    assert np.all(mixer.take() == 17000)
+    mixer.configure("apps", [dict(a, volume=0), dict(b, volume=220)])
+    assert len(readers) == 2 and np.all(mixer.take() == 20000)
+    mixer.configure("apps", [dict(a, birth=11)])
+    assert len(readers) == 3 and all(r.stop.is_set() for r in readers[:2])
+    mixer.close()
+    assert readers[2].stop.is_set() and not mixer.take().any()
+    assert "path" not in appaudio.selection([a])[0]
+
+
+def test_audio_preset_matches_only_unique_paths():
+    a = dict(pid=10, birth=101, path="C:/Game/game.exe", volume=37)
+    b = dict(pid=20, birth=102, path="C:/Radio/player.exe", volume=0)
+    saved = appaudio.preset([a, b])
+    assert saved == [dict(path=a["path"], volume=37), dict(path=b["path"], volume=0)]
+    with pytest.raises(ValueError):
+        appaudio.preset([a, dict(a, pid=40)])
+    chosen, absent = appaudio.restore_preset(saved, [dict(a, pid=1, birth=202, volume=100),
+                                                    dict(b, path="C:/Other/player.exe")])
+    assert chosen == {1: dict(a, pid=1, birth=202)} and absent == ["player.exe"]
+    chosen, absent = appaudio.restore_preset(saved, [a, dict(a, pid=40), b])
+    assert list(chosen) == [20] and absent == ["game.exe"] and chosen[20]["volume"] == 0
+
+
+def test_preview_only_adjusts_original_targets_and_all_tiers(monkeypatch):
+    sender = stream.StreamSender(None)
+    low = stream.StreamSender(None)
+    sender.lanes[1] = low
+    for target in (sender, low):
+        target.apps = [dict(pid=9, birth=11, volume=64)]
+        target.audio = "apps"
+    sender.change_levels([dict(pid=9, birth=15, volume=200)])
+    assert low.apps == sender.apps == [dict(pid=9, birth=11, volume=64)]
+    sender.change_levels([dict(pid=9, birth=11, volume=0)])
+    assert low.apps == sender.apps == [dict(pid=9, birth=11, volume=0)]
+
+
+def test_window_volume_and_reused_pid(monkeypatch):
+    sender = stream.StreamSender(None)
+    low = stream.StreamSender(None)
+    sender.lanes[1] = low
+    pid = os.getpid() + 1
+    current = dict(pid=pid, birth=10)
+    monkeypatch.setattr(stream.loopback, "available", lambda: True)
+    monkeypatch.setattr(appaudio, "process", lambda _: dict(current))
+    monkeypatch.setattr(appaudio, "parents", lambda: {})
+    for lane in (sender, low):
+        lane.source = dict(pid=pid, audio_birth=10, window_volume=57)
+    sender.change_audio("app", [])
+    assert sender.apps == low.apps == [dict(current, volume=57)]
+    sender.change_audio("app", [dict(current, volume=15)])
+    sender.change_audio("", [])
+    sender.change_audio("app", [])
+    assert sender.apps == low.apps == [dict(current, volume=15)]
+    sender.change_audio("", [])
+    current["birth"] += 1
+    sender.change_audio("app", [])
+    assert sender.apps == low.apps == [] and sender.audio != "system"
+
+
 def test_no_implicit_system_audio(monkeypatch):
     sender = stream.StreamSender(None)
     monkeypatch.setattr(stream.loopback, "available", lambda: True)

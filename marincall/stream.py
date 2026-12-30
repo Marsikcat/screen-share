@@ -391,7 +391,15 @@ class StreamSender(QObject):
     def _audio(self, audio, apps):
         if audio == APP_AUDIO:
             pid = self.source.get("pid")
-            apps = [appaudio.process(pid)] if pid and pid != os.getpid() else []
+            target = appaudio.process(pid) if pid and pid != os.getpid() else None
+            previous = next((a for a in apps if a.get("pid") == pid), None)
+            birth = self.source.setdefault("audio_birth", target and target["birth"])
+            if target and (target["birth"] != birth or (previous and previous["birth"] != birth)):
+                target = None
+            if target:
+                target["volume"] = (previous or {}).get("volume", self.source.get("window_volume", 100))
+                self.source["window_volume"] = target["volume"]
+            apps = [target] if target else []
         if audio in (APP_AUDIO, APPS_AUDIO, SYSTEM_AUDIO) and not loopback.available():
             self.warning.emit("Захват приложений недоступен. Звук отключён.")
             audio = ""
@@ -405,6 +413,17 @@ class StreamSender(QObject):
                          not chosen.intersection(appaudio.ancestors(tree.get(a["pid"]), tree))]
         if audio in (APP_AUDIO, APPS_AUDIO) and not self.apps:
             self.warning.emit("Нет доступных приложений. Звук отключён.")
+
+    def change_levels(self, apps):
+        """Update only matching active captures, without reopening audio sessions."""
+        levels = {(a["pid"], a["birth"]): a.get("volume", 100) for a in appaudio.selection(apps)}
+        if self.audio not in (APP_AUDIO, APPS_AUDIO):
+            return
+        self.apps = [dict(a, volume=levels.get((a["pid"], a["birth"]), a.get("volume", 100)))
+                     for a in self.apps]
+        self._send_control()
+        for lane in list(self.lanes.values()):
+            lane.change_levels(self.apps)
 
     def change_audio(self, audio, apps):
         self._audio(audio, apps)
@@ -427,7 +446,7 @@ class StreamSender(QObject):
         q = quality if isinstance(quality, dict) else QUALITY.get(quality, QUALITY["1080p60"])
         self._preset = dict(q)
         self._encoder, self._codec, self._idle = encoder, codec, idle
-        self.source = source
+        self.source = dict(source)
         self._audio(audio, source.get("apps", []))
         self.quality, self.adaptive = Quality(), adaptive and not self.header
         self.encoder_label = "Подготовка…"
@@ -435,7 +454,7 @@ class StreamSender(QObject):
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         listener.settimeout(20)
-        cfg = {"source": source, "fps": q["fps"], "height": q["h"], "kbps": q["kbps"],
+        cfg = {"source": {k: v for k, v in source.items() if k != "apps"}, "fps": q["fps"], "height": q["h"], "kbps": q["kbps"],
                "encoder": encoder, "codec": codec, "audio": self.audio, "apps": self.apps,
                "control": True, "switchable": not self.header, "idle": idle,
                "port": listener.getsockname()[1], "parent_pid": os.getpid()}
